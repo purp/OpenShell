@@ -1,103 +1,80 @@
-# One-item labeling runner
+# Labeler
 
-The labeler prepares one issue or PR, expands evidence through the shared helper,
-classifies it with CMA, and returns a validated preview. Explicitly authorized
-application uses the saved exact preview without reclassification. No automatic
-trigger or backlog execution is installed.
+Run one issue or PR through deterministic preparation, tool-free Claude classification, validation, and a label preview inside an OpenShell sandbox. Application requires an explicit second invocation against the saved preview. No automatic dispatch is installed.
 
 ## Setup
 
-Use a trusted POSIX checkout with `uv` and authenticated `gh`. Configure a
-trusted labeling identity with repository permissions. Provision canonical
-taxonomy/routing definitions and the approved `meta:labeler-checkpoint` label
-before corresponding applications; the runner never provisions repository labels.
+The host needs OpenShell, uv, and Ruby for the shared image transport. Building also needs Docker Buildx or Podman. The image supplies Python, gh, and the pinned native Claude CLI; no Anthropic SDK or managed-agent configuration is required.
 
-Provision a dedicated single-agent CMA configuration and an environment without
-preinstalled secrets. Pin a Sonnet configuration for initial observed runs.
-Configure `ANTHROPIC_API_KEY` in the invoking environment, never in evidence,
-arguments or committed files. The pinned version selects the model. The adapter
-disables tools, MCP servers and attached skills and supplies no GitHub credentials,
-repository mounts or vaults. Verify the saved configuration and CMA consumption
-on representative live runs before rollout; offline tests cannot establish them.
+The default target is gateway `tools`, workspace `factory`. Pass both selectors explicitly for local tests. The workspace must exist. Platform administrators bypass membership checks; a future service identity needs its own access. No members or workspace permissions are created by the launcher.
 
-## Invocation
+Use the existing `claude-code` provider/profile. Its binary rules must admit the image's `/usr/local/bin/claude`. Credentials stay gateway-managed; do not put them in arguments, the image, or evidence.
 
-From the checkout root, preview one issue or PR number or same-repository URL:
+Import the [GitHub labeling profile](providers/github-labeler.yaml) into the target workspace and create a `github-labeler` provider using a repository-scoped token. The profile permits evidence reads and label additions/removals, not comments, reviews, pushes, or repository-label creation. Confirm the providers before launching:
 
 ```shell
-packet_dir=$(mktemp -d /tmp/openshell-label-run.XXXXXX)
-uv run --no-project .agents/agents/labeler/run.py 5411 \
-  --repo NVIDIA/OpenShell --output "$packet_dir" \
-  --trusted-actor "$label_actor" --executor "$label_actor" \
-  --agent-id agent_CONFIGURED_ID --agent-version 1 \
-  --environment-id env_CONFIGURED_ID --human
+openshell --gateway os-local-ci --workspace factory profile describe claude-code
+openshell --gateway os-local-ci --workspace factory profile import \
+  -f .agents/agents/labeler/providers/github-labeler.yaml
+openshell --gateway os-local-ci --workspace factory provider create \
+  --name github-labeler --type github-labeler --credential GITHUB_TOKEN
 ```
 
-Ready work starts billable classification; preview performs no GitHub writes.
-Other preparation outcomes stop before creating an SDK client or session.
-Human `--force` bypasses only unchanged detection. `--request-preview` saves
-`request.json` without calling CMA or requiring an API key.
+Load `GITHUB_TOKEN` securely in the host environment before provider creation. Use `--claude-provider` and `--github-provider` for existing provider instance names. Provision canonical taxonomy/routing definitions and `meta:labeler-checkpoint` before corresponding applications; the runner never creates repository labels.
 
-The entry point installs the pinned `anthropic` SDK through script metadata.
-Imports and offline tests need no SDK. It replaces the adapter's temporary CLI.
-The SDK owns request retries and pagination; the runner never retries a
-classification. `--help` lists the shared budget/deadline defaults.
-`--budget-cents` is the invocation ceiling, divided into equal integer session
-ceilings across `--max-rounds` (1–8, default four). It must allow at least one
-cent per round. Classification rounds share a deadline; SDK retries can extend
-individual requests beyond it.
-
-Review `preview.json`, including exact `mutation_requests`, ambiguity,
-prerequisites and bookkeeping. After authorizing this one-item application:
+## Build and preview locally
 
 ```shell
-uv run --no-project .agents/agents/labeler/run.py 5411 \
-  --repo NVIDIA/OpenShell --output "$packet_dir" \
-  --trusted-actor "$label_actor" --executor "$label_actor" --apply --human
+mise run labeler:build -- --gateway os-local-ci --workspace factory
+
+packet_dir=$(mktemp -d /tmp/openshell-labeler.XXXXXX)
+uv run --no-project .agents/agents/labeler/run.py 5276 \
+  --gateway os-local-ci --workspace factory \
+  --output "$packet_dir" --trusted-actor purp --executor purp --human
 ```
 
-Application needs no CMA IDs or API key. The shared helper rechecks eligibility,
-material, labels and events, binds the exact preview, verifies additions before
-removals, and independently verifies completion. A classification no-op can
-still need checkpoint bookkeeping. See the [command/result contract](skills/label-issue/references/result-contract.md).
+The launcher builds the current checkout, creates a retained sandbox, runs `bin/runner.py`, and downloads artifacts to `$packet_dir/artifacts/`. `launch.json` records the sandbox and target. The GitHub executor must match the attached token's actual identity.
 
-## Evidence and reports
+Preview starts billable model calls only for eligible, changed items, and performs no GitHub writes. `--request-preview` prepares and saves a request without invoking Claude; use a fresh output directory for a subsequent classification. `--force` bypasses only unchanged detection.
 
-Trusted instructions come from this agent's skill, result contract, migration
-policy and [expansion prompt](prompts/classify.md). Item content stays in the
-untrusted user message. The classifier may request evidence IDs; the helper
-expands them and the next round receives all delivered packets. Metadata never
-substitutes for inspected content. Failed expansion, deferred delivery and
-partial coverage remain explicit. The runner caps evidence input at 2 MiB;
-larger cases need local inspection.
+Claude runs in bare print mode with no tools, MCP servers, project customizations, or session persistence. Its isolated environment excludes GitHub credentials. Model instructions come from the image's trusted skill, contract, policy, and prompt; item content remains evidence. Use `--model` to select a specific model ID instead of the default `sonnet` alias.
 
-Stdout is one JSON report. `--human` adds the shared summary and normalized
-ambiguity sentence to stderr. Never post labeling comments. Keep the output
-directory private: it holds evidence, proposals and exact payloads. Each fresh
-preparation needs an empty directory. `executions.json` records IDs before
-polling; `proposal-N.json`, `result.json`, `preview.json` and `applied.json`
-preserve review/application artifacts. Failures retain stage and execution
-references. Exit codes match the helper: 0 for success/skips, 2 for
-held/prerequisite/stale, 1 for error/partial.
+The default estimated budget is 50 cents divided across four possible classification/expansion rounds. `--budget-cents`, `--max-rounds` (1–8), and `--timeout` control those bounds. Claude's spending limit is a client estimate, not a guaranteed billing ceiling. The runner shares a classification deadline across rounds and kills the Claude process group on timeout or interruption. In-flight inference may still incur charges.
 
-## Recovery and activation
+## Review and apply
 
-On failure or interruption, the SDK adapter sends `user.interrupt`, waits for
-idle, and archives with a separate cleanup deadline. SDK retries can extend
-individual requests. Unconfirmed cleanup reports the session ID and warns that
-execution may continue. Successful sessions remain for review. An uncertain
-creation response may provide no ID; inspect CMA before starting another run.
-See the [session event API](https://platform.claude.com/docs/en/managed-agents/events-and-streaming).
+Review `artifacts/preview.json`, including exact mutations, ambiguity, and prerequisites. Then authorize that saved one-item application:
 
-Honor shared-helper retry times. Stale inputs require fresh preparation and
-review; partial/uncertain writes require fresh reconciliation, never replay of
-saved requests. A candidate checkpoint alone is not completion.
+```shell
+uv run --no-project .agents/agents/labeler/run.py 5276 \
+  --gateway os-local-ci --workspace factory \
+  --output "$packet_dir" --trusted-actor purp --executor purp --apply --human
+```
 
-Use one coordinated executor per item. Local POSIX locking does not serialize
-different hosts. Automatic acceptance dispatch and coordination across entry
-points remain follow-up work; `bin/events.py` only selects future invocations.
-In particular, a `GITHUB_TOKEN` acceptance write needs an explicit dispatch
-hook, including drafts and independently of later reviewer-routing success.
+Application reuses the retained sandbox, makes no model call, and rechecks fresh eligibility, evidence, labels, and events. The helper binds exact mutations, verifies additions before removals, and independently verifies completion. A classification no-op can require checkpoint bookkeeping. See the [result contract](skills/label-issue/references/result-contract.md).
+
+`executions.json` records local execution IDs, round outcomes, usage, and estimated cost. Proposals, previews, and application reports remain in the private output directory. Lookup, validation, partial-write, and uncertain-delivery failures never trigger automatic replay.
+
+The sandbox remains running for application and recovery, including after failures. Read its name from `launch.json` and delete it when finished:
+
+```shell
+openshell --gateway os-local-ci --workspace factory sandbox delete SANDBOX_NAME
+```
+
+If artifact transfer or command delivery fails, inspect that sandbox before retrying anything that could write labels. Keep one executor per item; local locking does not coordinate different hosts.
+
+## Kubernetes image delivery
+
+Build on the host and publish to a registry accessible to the cluster:
+
+```shell
+mise run labeler:build -- --gateway tools --workspace factory \
+  --publish-image REGISTRY/REPOSITORY:TAG
+```
+
+The build prints a digest-pinned reference. Pass it as `--image REGISTRY/REPOSITORY@sha256:DIGEST` to the same preview command with `--gateway tools --workspace factory`; this skips local builds. Use only trusted images matching this runner. Configure builder push access, node pull access, and a node-compatible image architecture separately.
+
+Builds reuse Gator's host-side image transport. They do not run as Kubernetes build jobs. In-cluster builds remain a shared-tooling follow-up.
 
 ## Verification
 
@@ -105,7 +82,4 @@ hook, including drafts and independently of later reviewer-routing success.
 mise run test:labeling-agent
 ```
 
-Offline tests use the current shared helper with fake GitHub and SDK services.
-Live CMA configuration, representative previews and authorized applications
-remain pending, including legacy migration, missing evidence, unchanged skips,
-human force and partial failures.
+Offline tests fake GitHub, Claude, image builds, and OpenShell. Live image builds, provider injection, sandbox execution, and authorized applications require separate validation.

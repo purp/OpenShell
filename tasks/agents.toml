@@ -1,0 +1,3 @@
+["labeler:build"]
+description = "Build or publish the labeler image using the selected gateway's image transport"
+run = "uv run --no-project .agents/agents/labeler/run.py --build-only"

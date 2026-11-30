@@ -1,0 +1,32 @@
+id: github-labeler
+display_name: GitHub Labeler
+description: Read OpenShell evidence and reconcile issue and PR labels
+category: source_control
+credentials:
+  - name: api_token
+    description: Repository-scoped GitHub token for evidence and labeling
+    env_vars: [GITHUB_TOKEN, GH_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [api_token]
+endpoints:
+  - host: api.github.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow: {method: GET, path: /user}
+      - allow: {method: GET, path: /repos/ai-openshell/openshell}
+      - allow: {method: GET, path: /repos/ai-openshell/openshell/**}
+  - host: api.github.com
+    port: 443
+    path: /graphql
+    protocol: graphql
+    enforcement: enforce
+    rules:
+      - allow: {operation_type: query}
+      - allow: {operation_type: mutation, fields: [addLabelsToLabelable]}
+      - allow: {operation_type: mutation, fields: [removeLabelsFromLabelable]}
+binaries: [/usr/bin/gh]

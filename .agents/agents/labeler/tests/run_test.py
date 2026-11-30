@@ -8,37 +8,25 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
-import run as runner
-from classifier import AgentConfig
-from classifier_test import FakeClient, sdk_page
+import runner
+from classifier import ModelConfig
 from evidence_test import REPO
 from github import GitHubError
 from reconciliation_test import LiveAPI
 
-CONFIG = AgentConfig("agent_test", 1, "env_test")
+CONFIG = ModelConfig("sonnet")
 
 
-class CMA(FakeClient):
-    """Complete SDK sessions bound to the actual prepared envelope."""
-
+class FakeClassifier:
     def __init__(self, proposals=None):
-        super().__init__([])
         self.proposals = iter(proposals) if proposals is not None else None
         self.requests = []
-        self.sessions.create.side_effect = self.create
-        self.sessions.events.list.side_effect = self.events
 
-    def create(self, **options):
-        payload = {
-            key: value
-            for key, value in options.items()
-            if key not in {"timeout", "betas"}
-        }
-        self.requests.append(payload)
-        evidence = json.loads(payload["initial_events"][0]["content"][0]["text"])
+    def __call__(self, request, **_options):
+        self.requests.append(request)
+        evidence = request["evidence"]
         manifest = evidence["manifest"]
         self.result = {
             key: manifest[key]
@@ -64,23 +52,7 @@ class CMA(FakeClient):
         if self.proposals is not None:
             value = next(self.proposals)
             self.result = value(self.result) if callable(value) else value
-        return SimpleNamespace(id=f"sesn_test{len(self.requests)}")
-
-    def events(self, _session_id, **_options):
-        return sdk_page(
-            [
-                {
-                    "id": "message",
-                    "type": "agent.message",
-                    "content": [{"type": "text", "text": json.dumps(self.result)}],
-                },
-                {
-                    "id": "idle",
-                    "type": "session.status_idle",
-                    "stop_reason": {"type": "end_turn"},
-                },
-            ]
-        )
+        return {"proposal": self.result, "usage": {"input_tokens": 10}}
 
 
 class RunnerTests(unittest.TestCase):
@@ -89,7 +61,7 @@ class RunnerTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name) / "run"
         self.api = LiveAPI()
-        self.cma = CMA()
+        self.classifier = FakeClassifier()
 
     def run_item(self, **options):
         defaults = {
@@ -97,7 +69,7 @@ class RunnerTests(unittest.TestCase):
             "trusted_actors": {"maintainer"},
             "executor": "maintainer",
             "config": CONFIG,
-            "client": self.cma,
+            "classifier": self.classifier,
         }
         return runner.run(REPO, 3, self.directory, **(defaults | options))
 
@@ -107,23 +79,24 @@ class RunnerTests(unittest.TestCase):
         report = self.run_item()
         self.assertEqual(report["status"], "preview", report)
         self.assertEqual(self.api.writes, [])
-        self.assertEqual(report["executions"][0]["session_id"], "sesn_test1")
+        self.assertTrue(report["executions"][0]["execution_id"])
+        self.assertEqual(report["executions"][0]["usage"], {"input_tokens": 10})
         applied = self.run_item(apply_saved=True, config=None)
         self.assertEqual(applied["status"], "applied", applied)
         self.assertTrue(applied["checkpoint_verified"])
-        self.assertEqual(len(self.cma.requests), 1)
+        self.assertEqual(len(self.classifier.requests), 1)
         self.assertTrue((self.directory / "applied.json").exists())
 
     def test_unchanged_is_model_free_and_force_only_bypasses_unchanged(self):
         self.run_item()
         self.run_item(apply_saved=True)
         self.directory = Path(self.temp.name) / "unchanged"
-        report = self.run_item(config=None, client=None)
+        report = self.run_item(config=None, classifier=None)
         self.assertEqual(report["status"], "unchanged", report)
         self.directory = Path(self.temp.name) / "forced"
         report = self.run_item(force=True)
         self.assertEqual(report["status"], "preview", report)
-        self.assertEqual(len(self.cma.requests), 2)
+        self.assertEqual(len(self.classifier.requests), 2)
         self.assertEqual(len(self.api.writes), 2)
 
     def test_deterministic_terminal_preparations_never_create_a_model_session(self):
@@ -138,9 +111,9 @@ class RunnerTests(unittest.TestCase):
                         "classifier_required": False,
                     },
                 ),
-                patch.object(runner, "create_client") as factory,
+                patch.object(runner, "classify") as factory,
             ):
-                report = self.run_item(config=None, client=None, force=True)
+                report = self.run_item(config=None, classifier=None, force=True)
             self.assertEqual(report["status"], status)
             factory.assert_not_called()
         self.assertEqual(self.api.writes, [])
@@ -149,7 +122,7 @@ class RunnerTests(unittest.TestCase):
         self.api.item.update(state="closed", state_reason="completed")
         report = self.run_item(force=True, config=None)
         self.assertIn(report["status"], {"skipped", "held"})
-        self.assertEqual(self.cma.requests, [])
+        self.assertEqual(self.classifier.requests, [])
 
     def test_lookup_failure_remains_error(self):
         def failing_api(*_args, **_kwargs):
@@ -158,37 +131,37 @@ class RunnerTests(unittest.TestCase):
         report = self.run_item(api=failing_api)
         self.assertEqual(report["status"], "error")
         self.assertEqual(report["error"]["status"], 503)
-        self.assertEqual(self.cma.requests, [])
+        self.assertEqual(self.classifier.requests, [])
 
     def test_request_preview_uses_trusted_files_without_transport_or_key(self):
-        with patch.object(runner, "create_client") as factory:
-            report = self.run_item(request_preview=True, client=None)
+        with patch.object(runner, "classify") as factory:
+            report = self.run_item(request_preview=True, classifier=None)
         factory.assert_not_called()
         self.assertEqual(report["status"], "ready", report)
         request = runner.read(self.directory / "request.json")
-        self.assertIn("Choose the desired set", request["agent"]["system"])
-        self.assertIn("schema_version", request["agent"]["system"])
-        self.assertEqual(request["agent"]["tools"], [])
-        self.assertEqual(request["budget"]["max_list_cost"]["amount"], "12")
+        self.assertIn("Choose the desired set", request["system"])
+        self.assertIn("schema_version", request["system"])
+        self.assertNotIn("tools", request)
+        self.assertEqual(request["budget_cents"], 12)
         self.assertEqual(self.api.writes, [])
 
     def test_evidence_expansion_preserves_packets_and_uses_helper(self):
-        self.cma = CMA([{"expand_evidence": ["comments"]}, lambda result: result])
+        self.classifier = FakeClassifier(
+            [{"expand_evidence": ["comments"]}, lambda result: result]
+        )
         with patch.object(
             runner, "expand_evidence", wraps=runner.expand_evidence
         ) as expand:
             report = self.run_item()
         self.assertEqual(report["status"], "preview", report)
         expand.assert_called_once()
-        second = json.loads(
-            self.cma.requests[1]["initial_events"][0]["content"][0]["text"]
-        )
+        second = self.classifier.requests[1]["evidence"]
         self.assertEqual(len(second["packets"]), 2)
         self.assertIn("content", second["packets"][1]["evidence_index"]["comments"])
         self.assertEqual(len(report["executions"]), 2)
 
     def test_unknown_evidence_is_error_and_never_applies(self):
-        self.cma = CMA([{"expand_evidence": ["invented"]}])
+        self.classifier = FakeClassifier([{"expand_evidence": ["invented"]}])
         report = self.run_item()
         self.assertEqual(report["status"], "error")
         self.assertEqual(report["stage"], "expand")
@@ -196,7 +169,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.api.writes, [])
 
     def test_expansion_failure_does_not_claim_complete_evidence(self):
-        self.cma = CMA([{"expand_evidence": ["comments"]}])
+        self.classifier = FakeClassifier([{"expand_evidence": ["comments"]}])
         with patch.object(
             runner,
             "expand_evidence",
@@ -207,10 +180,10 @@ class RunnerTests(unittest.TestCase):
             report = self.run_item()
         self.assertEqual(report["status"], "error")
         self.assertEqual(report["error"]["retry_at"], "later")
-        self.assertEqual(len(self.cma.requests), 1)
+        self.assertEqual(len(self.classifier.requests), 1)
 
     def test_deferred_requested_content_stops_with_prerequisite(self):
-        self.cma = CMA([{"expand_evidence": ["comments"]}])
+        self.classifier = FakeClassifier([{"expand_evidence": ["comments"]}])
 
         def deferred(snapshot, _ids, **_options):
             packet = runner.read(snapshot["packet_path"])
@@ -220,24 +193,24 @@ class RunnerTests(unittest.TestCase):
         with patch.object(runner, "expand_evidence", side_effect=deferred):
             report = self.run_item()
         self.assertEqual(report["status"], "prerequisite", report)
-        self.assertEqual(len(self.cma.requests), 1)
+        self.assertEqual(len(self.classifier.requests), 1)
         self.assertEqual(self.api.writes, [])
 
     def test_expansion_round_limit_does_not_validate_or_write(self):
-        self.cma = CMA([{"expand_evidence": ["comments"]}])
+        self.classifier = FakeClassifier([{"expand_evidence": ["comments"]}])
         report = self.run_item(max_rounds=1)
         self.assertEqual(report["status"], "held")
         self.assertEqual(self.api.writes, [])
 
     def test_repeated_expansion_stops_without_looping(self):
-        self.cma = CMA([{"expand_evidence": ["comments"]}] * 3)
+        self.classifier = FakeClassifier([{"expand_evidence": ["comments"]}] * 3)
         report = self.run_item()
         self.assertEqual(report["status"], "error")
         self.assertIn("Repeated", report["error"]["message"])
-        self.assertEqual(len(self.cma.requests), 2)
+        self.assertEqual(len(self.classifier.requests), 2)
 
     def test_invalid_proposal_uses_shared_validator(self):
-        self.cma = CMA([lambda result: result | {"area": "invented"}])
+        self.classifier = FakeClassifier([lambda result: result | {"area": "invented"}])
         report = self.run_item()
         self.assertEqual(report["status"], "held", report)
         self.assertEqual(self.api.writes, [])
@@ -257,7 +230,7 @@ class RunnerTests(unittest.TestCase):
         report = self.run_item(apply_saved=True)
         self.assertEqual(report["status"], "stale", report)
         self.assertEqual(self.api.writes, [])
-        self.assertEqual(len(self.cma.requests), 1)
+        self.assertEqual(len(self.classifier.requests), 1)
 
     def test_changed_exact_preview_blocks_apply(self):
         self.run_item()
@@ -279,18 +252,18 @@ class RunnerTests(unittest.TestCase):
         retried = self.run_item(apply_saved=True)
         self.assertEqual(retried["status"], "stale", retried)
         self.assertEqual(len(self.api.writes), writes)
-        self.assertEqual(len(self.cma.requests), 1)
+        self.assertEqual(len(self.classifier.requests), 1)
 
-    def test_session_reference_persisted_before_poll_failure(self):
-        self.cma.sessions.events.list.side_effect = RuntimeError("poll unavailable")
-        report = self.run_item()
+    def test_execution_reference_persisted_before_classifier_failure(self):
+        def fail(_request, **_options):
+            saved = runner.read(self.directory / "executions.json")
+            self.assertEqual(saved[0]["status"], "started")
+            self.assertTrue(saved[0]["execution_id"])
+            raise RuntimeError("classifier failed")
+
+        report = self.run_item(classifier=fail)
         self.assertEqual(report["status"], "error")
-        self.assertEqual(report["executions"][0]["session_id"], "sesn_test1")
-        self.assertIn("session archived", report["error"]["message"])
-        self.assertEqual(
-            runner.read(self.directory / "executions.json")[0]["session_id"],
-            "sesn_test1",
-        )
+        self.assertEqual(report["executions"][0]["status"], "failed")
         self.assertEqual(self.api.writes, [])
 
     def test_report_save_failure_preserves_post_write_outcome(self):
@@ -308,7 +281,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(report["stage"], "apply")
         self.assertIn("storage unavailable", report["error"]["message"])
         self.assertEqual(len(self.api.writes), 2)
-        self.assertEqual(len(self.cma.requests), 1)
+        self.assertEqual(len(self.classifier.requests), 1)
 
     def test_cannot_overwrite_artifacts_or_apply_another_item(self):
         self.run_item()
@@ -329,7 +302,7 @@ class RunnerTests(unittest.TestCase):
         with patch.object(runner, "MAX_INPUT_BYTES", 1):
             report = self.run_item()
         self.assertEqual(report["status"], "error")
-        self.assertEqual(self.cma.requests, [])
+        self.assertEqual(self.classifier.requests, [])
 
     def test_cli_resolves_url_and_reports_shared_summary(self):
         args = [
@@ -371,12 +344,12 @@ class RunnerTests(unittest.TestCase):
                 "created_at": "2026-11-07T00:00:00Z",
             }
         ]
-        self.cma = CMA([{"expand_evidence": ["comment:7"]}, lambda result: result])
+        self.classifier = FakeClassifier(
+            [{"expand_evidence": ["comment:7"]}, lambda result: result]
+        )
         report = self.run_item()
         self.assertEqual(report["status"], "preview", report)
-        payload = json.loads(
-            self.cma.requests[1]["initial_events"][0]["content"][0]["text"]
-        )
+        payload = self.classifier.requests[1]["evidence"]
         entry = payload["packets"][-1]["evidence_index"]["comment:7"]
         self.assertEqual(
             entry["content"]["body"], self.api.collections["comments"][0]["body"]
@@ -394,64 +367,25 @@ class RunnerTests(unittest.TestCase):
         self.assertIn(report["status"], {"held", "stale", "skipped"}, report)
         self.assertEqual(self.api.writes, [])
 
-    def test_uncertain_session_creation_is_not_retried_or_classified_as_label_success(
-        self,
-    ):
-        from classifier import ClassifierError
-
-        with patch.object(
-            self.cma.sessions,
-            "create",
-            side_effect=ClassifierError(
-                "Session creation response unavailable", uncertain_write=True
-            ),
-        ) as request:
-            report = self.run_item()
-        request.assert_called_once()
-        self.assertEqual(report["status"], "error")
-        self.assertTrue(report["error"]["uncertain_write"])
-        self.assertEqual(report["executions"], [])
-        self.assertEqual(self.api.writes, [])
-
     def test_classification_deadline_spans_expansion_rounds(self):
-        self.cma = CMA([{"expand_evidence": ["comments"]}])
+        self.classifier = FakeClassifier([{"expand_evidence": ["comments"]}])
         ticks = iter([0, 1, 181])
         report = self.run_item(clock=lambda: next(ticks))
         self.assertEqual(report["status"], "error")
         self.assertIn("deadline", report["error"]["message"])
-        self.assertEqual(len(self.cma.requests), 1)
-
-    def test_owned_sdk_client_is_reused_and_closed_after_expansion(self):
-        self.cma = CMA([{"expand_evidence": ["comments"]}, lambda result: result])
-        with patch.object(runner, "create_client") as factory:
-            factory.return_value.__enter__.return_value = self.cma
-            report = self.run_item(client=None)
-        self.assertEqual(report["status"], "preview", report)
-        factory.assert_called_once()
-        factory.return_value.__exit__.assert_called_once()
-        self.assertEqual(len(self.cma.requests), 2)
-
-    def test_owned_sdk_client_is_closed_after_failure(self):
-        with patch.object(runner, "create_client") as factory:
-            factory.return_value.__enter__.return_value = self.cma
-            self.cma.sessions.events.list.side_effect = RuntimeError("poll failed")
-            report = self.run_item(client=None)
-        self.assertEqual(report["status"], "error", report)
-        factory.return_value.__exit__.assert_called_once()
-        self.cma.sessions.events.send.assert_called_once()
-        self.cma.sessions.archive.assert_called_once()
+        self.assertEqual(len(self.classifier.requests), 1)
 
     def test_timeout_and_budget_validation(self):
         for options in (
             {"timeout": float("nan")},
             {"max_rounds": 0},
-            {"config": AgentConfig("agent_test", 1, "env_test", 1)},
+            {"config": ModelConfig("sonnet", 1)},
             {"apply_saved": True, "force": True},
         ):
             with self.subTest(options=options):
                 report = self.run_item(**options)
                 self.assertEqual(report["status"], "error")
-        self.assertEqual(self.cma.requests, [])
+        self.assertEqual(self.classifier.requests, [])
 
 
 if __name__ == "__main__":

@@ -11,12 +11,12 @@ Return the complete content-derived classification. Existing labels are reconcil
 
 ## Prepare and inspect
 
-For the managed end-to-end path, use
+For sandboxed end-to-end labeling, use
 `uv run --no-project .agents/agents/labeler/run.py <number-or-URL>`
-with the identity, CMA configuration and output directory in the
+with the gateway, workspace, providers, identity and output directory in the
 [runner setup](../../README.md). Preview is the default; authorized `--apply`
 uses the saved exact preview without reclassification. `--request-preview`
-saves the model request without a session.
+saves the model request without calling Claude.
 
 Use the [commands and result contract](references/result-contract.md) to prepare evidence, preview labels and apply changes.
 
