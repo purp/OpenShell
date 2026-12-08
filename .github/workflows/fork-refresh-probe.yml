@@ -1,0 +1,25 @@
+name: Fork refresh probe
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: select
+        run: python3 tasks/scripts/refresh_maintainer_approval.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      - name: Confirm no action on an unapproved head
+        env:
+          ACTION: ${{ steps.select.outputs.action }}
+        run: test -z "$ACTION"
