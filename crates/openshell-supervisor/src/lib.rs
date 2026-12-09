@@ -1810,11 +1810,13 @@ pub async fn run_sandbox_instance(
                 wait_agent
                     .wait()
                     .await
-                    .map(boundary_exit_code)
                     .map_err(|error| miette::miette!(error.to_string()))
             };
             tokio::select! {
-                result = wait => break Some((result?, true)),
+                result = wait => {
+                    let status = result?;
+                    break Some((boundary_exit_code(status), exit_signal(status), true));
+                }
                 () = &mut proxy_exited => {
                     let _ = running.terminate().await;
                     return Err(miette::miette!(
@@ -1840,7 +1842,7 @@ pub async fn run_sandbox_instance(
                     let exit_code =
                         Box::pin(stop_workload(wait, || running.terminate(), shutdown_deadline))
                             .await?;
-                    break Some((exit_code, false));
+                    break Some((exit_code, None, false));
                 }
                 // The agent wait is cancelled while suspending so a fenced
                 // generation's stream failure cannot race the suspension.
@@ -1857,7 +1859,7 @@ pub async fn run_sandbox_instance(
                 }
             }
         };
-        let Some((exit_code, mut retain_access)) = lifecycle else {
+        let Some((exit_code, main_signal, mut retain_access)) = lifecycle else {
             // A suspended boundary is retained by the backend: never send
             // TerminateBoundary or publish a main-process exit. Dropping the
             // access plane closes this supervisor's gateway session.
@@ -1903,7 +1905,7 @@ pub async fn run_sandbox_instance(
         // lifecycle select above and must not be polled again.
         let mut completion_cancelled = !retain_access;
         if retain_access && let Some(marker) = main_exit_marker.as_deref() {
-            persist_main_exit_marker(marker, exit_code)
+            persist_main_exit_marker(marker, exit_code, main_signal)
                 .into_diagnostic()
                 .wrap_err("persist canonical-process completion marker")?;
         }
@@ -2043,8 +2045,31 @@ fn observe_adopted_execs(processes: &[Arc<openshell_sandbox_backend::BoundaryPro
     }
 }
 
-fn persist_main_exit_marker(path: &std::path::Path, exit_code: i32) -> std::io::Result<()> {
-    write_private_file_atomically(path, format!("exit_code={exit_code}\n").as_bytes())
+/// The signal that killed a process, kept beside its flattened exit code
+/// (brokered-openshell prototype, scheduler signal mode).
+fn exit_signal(status: openshell_isolation_interface::contract::BoundaryExitStatus) -> Option<i32> {
+    match status {
+        openshell_isolation_interface::contract::BoundaryExitStatus::Signaled(signal) => {
+            Some(signal)
+        }
+        openshell_isolation_interface::contract::BoundaryExitStatus::Exited(_) => None,
+    }
+}
+
+/// `exit_code=N`, the flattened status, and for a process killed by a signal
+/// also `signal=N`, so a scheduler adapter can end its task by the same
+/// signal rather than report 128+N as an exit (brokered-openshell prototype,
+/// scheduler signal mode).
+fn persist_main_exit_marker(
+    path: &std::path::Path,
+    exit_code: i32,
+    signal: Option<i32>,
+) -> std::io::Result<()> {
+    let mut record = format!("exit_code={exit_code}\n");
+    if let Some(signal) = signal {
+        record.push_str(&format!("signal={signal}\n"));
+    }
+    write_private_file_atomically(path, record.as_bytes())
 }
 
 /// Replace `path` with `contents` via an owner-only (0600) temporary file in
@@ -5044,13 +5069,24 @@ mod tests {
 
     #[test]
     fn main_exit_marker_atomically_replaces_previous_value() {
+        use openshell_isolation_interface::contract::BoundaryExitStatus;
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("main-exited");
         std::fs::write(&marker, b"stale\n").unwrap();
 
-        persist_main_exit_marker(&marker, 23).unwrap();
+        let persist = |status: BoundaryExitStatus| {
+            persist_main_exit_marker(&marker, boundary_exit_code(status), exit_signal(status))
+                .unwrap();
+            std::fs::read_to_string(&marker).unwrap()
+        };
 
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "exit_code=23\n");
+        assert_eq!(persist(BoundaryExitStatus::Exited(23)), "exit_code=23\n");
+        assert_eq!(
+            persist(BoundaryExitStatus::Signaled(15)),
+            "exit_code=143\nsignal=15\n"
+        );
+        // A process that exited 143 by itself was not killed by a signal.
+        assert_eq!(persist(BoundaryExitStatus::Exited(143)), "exit_code=143\n");
         assert!(
             !directory
                 .path()

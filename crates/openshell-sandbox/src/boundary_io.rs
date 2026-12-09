@@ -96,6 +96,19 @@ impl BoundaryRuntimeState {
         self.state.load(Ordering::Acquire) == RUNTIME_ACTIVE
     }
 
+    /// Whether a scheduler signal may still reach the workload: while the
+    /// boundary is active, or frozen during supervisor recovery (a stopped
+    /// process keeps a handled signal pending until it resumes). Not once
+    /// the boundary has terminated or lost enforcement (brokered-openshell
+    /// prototype, scheduler signal mode).
+    #[must_use]
+    pub fn accepts_scheduler_signals(&self) -> bool {
+        matches!(
+            self.state.load(Ordering::Acquire),
+            RUNTIME_ACTIVE | RUNTIME_FROZEN
+        )
+    }
+
     #[must_use]
     pub fn enforcement_was_lost(&self) -> bool {
         self.state.load(Ordering::Acquire) == RUNTIME_ENFORCEMENT_LOST
@@ -1976,5 +1989,26 @@ mod tests {
         );
         let _ = live.kill();
         let _ = live.wait();
+    }
+
+    /// Scheduler signal mode: a relayed signal still reaches a workload that
+    /// is running or frozen for recovery, never one whose boundary ended or
+    /// lost enforcement (that termination stays immediate).
+    #[test]
+    fn scheduler_signals_stop_once_the_boundary_no_longer_enforces() {
+        let runtime = BoundaryRuntimeState::new_exclusive_pid_namespace();
+        assert!(runtime.accepts_scheduler_signals());
+        assert!(runtime.freeze(1));
+        assert!(runtime.accepts_scheduler_signals());
+        assert!(runtime.begin_enforcement_loss_termination());
+        assert!(!runtime.accepts_scheduler_signals());
+
+        let runtime = BoundaryRuntimeState::new_exclusive_pid_namespace();
+        assert!(runtime.deactivate_for_enforcement_loss());
+        assert!(!runtime.accepts_scheduler_signals());
+
+        let runtime = BoundaryRuntimeState::new_exclusive_pid_namespace();
+        assert!(runtime.begin_termination());
+        assert!(!runtime.accepts_scheduler_signals());
     }
 }

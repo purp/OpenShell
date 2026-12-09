@@ -262,4 +262,20 @@ impl AgentSignaler {
     pub fn hangup(&self) -> Result<()> {
         self.deliver(nix::sys::signal::Signal::SIGHUP)
     }
+
+    /// Deliver `signal` to the agent's own process only, not its group, as
+    /// Slurm signals a task by default (brokered-openshell prototype,
+    /// scheduler signal mode). Guarded like [`Self::deliver`], so a reaped
+    /// PID is never signalled.
+    pub fn deliver_to_process(&self, signal: nix::sys::signal::Signal) -> Result<()> {
+        let _guard = self
+            .signal_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.terminal.load(Ordering::Acquire) {
+            return Err(miette::miette!("agent has exited"));
+        }
+        let pid = i32::try_from(self.pid).unwrap_or(i32::MAX);
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).into_diagnostic()
+    }
 }

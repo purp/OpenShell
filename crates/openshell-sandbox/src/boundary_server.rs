@@ -242,6 +242,55 @@ mod linux {
         BOUNDARY_TERMINATION_REQUESTED.store(true, Ordering::Release);
     }
 
+    /// The signals a launcher may relay in scheduler signal mode: Slurm's
+    /// terminating and warning signals (brokered-openshell prototype).
+    fn scheduler_signal(raw: i32) -> Option<nix::sys::signal::Signal> {
+        use nix::sys::signal::Signal;
+        [
+            Signal::SIGTERM,
+            Signal::SIGINT,
+            Signal::SIGHUP,
+            Signal::SIGUSR1,
+            Signal::SIGUSR2,
+        ]
+        .into_iter()
+        .find(|signal| *signal as i32 == raw)
+    }
+
+    /// Scheduler signal mode (brokered-openshell prototype): a launcher that
+    /// started this runtime by descriptor relays the scheduler's signals over
+    /// the bootstrap channel, one byte each, because under Slurm's default
+    /// only the launcher, the task's own process, receives them. Ends when
+    /// the launcher closes the channel.
+    fn start_scheduler_signal_relay(runtime: &Arc<BoundaryRuntime>) -> Result<(), String> {
+        let Some(channel) = crate::launch_fd::take_signal_channel()? else {
+            return Ok(());
+        };
+        let runtime = Arc::downgrade(runtime);
+        std::thread::Builder::new()
+            .name("scheduler-signals".to_string())
+            .spawn(move || {
+                let mut channel = File::from(channel);
+                let mut byte = [0_u8; 1];
+                loop {
+                    match channel.read(&mut byte) {
+                        Ok(0) => return,
+                        Ok(_) => match runtime.upgrade() {
+                            Some(runtime) => runtime.deliver_scheduler_signal(i32::from(byte[0])),
+                            None => return,
+                        },
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "Scheduler signal channel failed; relaying stops");
+                            return;
+                        }
+                    }
+                }
+            })
+            .map(|_| ())
+            .map_err(|error| format!("start the scheduler signal relay: {error}"))
+    }
+
     pub fn run_boundary(
         config_path: &Path,
         qualification: crate::RuntimeQualification,
@@ -327,6 +376,7 @@ mod linux {
             launcher,
             qualification,
         )?);
+        start_scheduler_signal_relay(&runtime)?;
         serve_then_stop(process_runtime, &config.listener, runtime)
     }
 
@@ -3441,6 +3491,34 @@ mod linux {
             }
         }
 
+        /// A scheduler signal the launcher relayed (scheduler signal mode,
+        /// brokered-openshell prototype). It reaches the canonical process
+        /// alone, as Slurm signals a task, and leaves enforcement as it is:
+        /// the boundary keeps mediating until the workload exits or the
+        /// scheduler's SIGKILL ends the step. Before the workload starts it
+        /// ends the boundary, as a signal to the runtime itself would.
+        fn deliver_scheduler_signal(&self, raw: i32) {
+            let Some(signal) = scheduler_signal(raw) else {
+                tracing::warn!(signal = raw, "Ignoring a relayed signal outside scheduler signal mode's set");
+                return;
+            };
+            let process = match &*lock(&self.state) {
+                RuntimeState::Running(process) => Some(process.clone()),
+                RuntimeState::AwaitingAttach
+                | RuntimeState::Bound(_)
+                | RuntimeState::Ready(_) => None,
+            };
+            let Some(process) = process else {
+                tracing::info!(?signal, "Scheduler signal before the workload started; ending the boundary");
+                request_boundary_termination(raw);
+                return;
+            };
+            match process.deliver_scheduler_signal(signal) {
+                Ok(()) => tracing::info!(?signal, "Delivered a scheduler signal to the workload"),
+                Err(error) => tracing::info!(?signal, %error, "Scheduler signal not delivered"),
+            }
+        }
+
         fn dispatch(&self, envelope: RequestEnvelope) -> Response {
             if envelope.validate_payload_digest().is_err() {
                 return guest_error(
@@ -4545,6 +4623,20 @@ mod linux {
         fn has_exited(&self) -> bool {
             let (state, _) = &*self.exit;
             lock(state).is_some()
+        }
+
+        /// Deliver a relayed scheduler signal to this process alone, while
+        /// the boundary still enforces (active, or frozen for recovery).
+        fn deliver_scheduler_signal(&self, signal: nix::sys::signal::Signal) -> Result<(), String> {
+            if self.has_exited() {
+                return Err("the workload has exited".to_string());
+            }
+            if !self.boundary_runtime.accepts_scheduler_signals() {
+                return Err("the boundary no longer enforces".to_string());
+            }
+            self.signaler
+                .deliver_to_process(signal)
+                .map_err(|error| format!("signal the workload: {error}"))
         }
 
         fn exit_status(&self) -> Option<ExitStatusWire> {
@@ -5827,6 +5919,22 @@ mod linux {
             assert_eq!(boundary_termination_signal_name(libc::SIGTERM), "SIGTERM");
             assert_eq!(boundary_termination_signal_name(libc::SIGINT), "SIGINT");
             assert_eq!(boundary_termination_signal_name(0), "unknown signal");
+        }
+
+        #[test]
+        fn scheduler_signal_mode_relays_only_terminating_and_warning_signals() {
+            for raw in [
+                libc::SIGTERM,
+                libc::SIGINT,
+                libc::SIGHUP,
+                libc::SIGUSR1,
+                libc::SIGUSR2,
+            ] {
+                assert_eq!(scheduler_signal(raw).map(|signal| signal as i32), Some(raw));
+            }
+            for raw in [0, libc::SIGKILL, libc::SIGSTOP, libc::SIGCONT, libc::SIGQUIT, 255] {
+                assert_eq!(scheduler_signal(raw), None, "{raw}");
+            }
         }
 
         #[test]

@@ -378,6 +378,12 @@ pub struct MainSession {
 impl MainSession {
     const REMOTE_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     const CONTAINER_LOG_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    /// Scheduler signal mode (brokered-openshell prototype): how long the
+    /// canonical process's output may still drain once it has exited before
+    /// its exit is published. Slurm ends a step when its task exits and kills
+    /// what is left, so a descendant holding the output open must not keep
+    /// the task alive.
+    const SCHEDULER_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
     #[cfg(test)]
     pub fn inert() -> Arc<Self> {
         Self::inert_with_input().0
@@ -721,12 +727,41 @@ impl MainSession {
     ///
     /// Returns whether terminal delivery must complete before shutdown.
     pub async fn finish(&self, exit_code: i32, attachment_expected: bool) -> bool {
+        if crate::launch_fd::scheduler_mode() {
+            return self
+                .finish_within(
+                    exit_code,
+                    attachment_expected,
+                    Self::SCHEDULER_OUTPUT_DRAIN_TIMEOUT,
+                )
+                .await;
+        }
         self.finish_with_timeout(
             exit_code,
             attachment_expected,
             Self::CONTAINER_LOG_DRAIN_TIMEOUT,
         )
         .await
+    }
+
+    /// Finish with every output wait bounded by `bound`: what the process
+    /// left in its pipes is relayed, and output that a descendant still
+    /// holds open no longer delays the exit (scheduler signal mode).
+    async fn finish_within(
+        &self,
+        exit_code: i32,
+        attachment_expected: bool,
+        bound: std::time::Duration,
+    ) -> bool {
+        let _ = tokio::time::timeout(bound, self.wait_for_output_readers()).await;
+        if let Some(container_log) = &self.container_log
+            && tokio::time::timeout(bound, container_log.drain())
+                .await
+                .is_err()
+        {
+            self.container_log_released.send_replace(true);
+        }
+        self.complete_finish(exit_code, attachment_expected)
     }
 
     async fn finish_with_timeout(
@@ -1238,6 +1273,29 @@ mod tests {
                 .await
                 .expect("terminal status after bounded drain"),
             MainOutput::Exit(19)
+        ));
+    }
+
+    /// Scheduler signal mode: a descendant that keeps the canonical
+    /// process's output open no longer withholds its exit.
+    #[tokio::test]
+    async fn scheduler_finish_publishes_the_exit_while_a_descendant_holds_output() {
+        let mut session = MainSession::inert();
+        Arc::get_mut(&mut session)
+            .expect("sole test session reference")
+            .readers_remaining = AtomicUsize::new(1);
+        let mut output = session.subscribe();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.finish_within(3, false, std::time::Duration::from_millis(10)),
+        )
+        .await
+        .expect("a bounded finish must not wait for the open output");
+
+        assert!(matches!(
+            output.recv().await.expect("terminal status"),
+            MainOutput::Exit(3)
         ));
     }
 

@@ -16,6 +16,9 @@
 //!   nothing is unlinked. Delivery after exec matters: exec resets
 //!   dumpability, so a memfd inherited across exec would sit, readable through
 //!   `/proc/PID/fd` by the same user, until the runtime hardened itself.
+//!   The socket then stays open: the launcher relays the scheduler's signals
+//!   over it, one byte each, for the boundary to deliver to the workload
+//!   (scheduler signal mode; see `boundary_server`).
 //! - `--control-listener-fd M`: a listening Unix stream socket that the agent
 //!   bound in a host directory the workload cannot reach. The boundary accepts
 //!   supervisor connections on it instead of binding the configured path, so
@@ -61,11 +64,12 @@ struct LaunchBundle {
     peer_plane: Option<String>,
 }
 
-/// What the boundary takes from the bundle once: its TLS identity and the
-/// control listener.
+/// What the boundary takes from the bundle once: its TLS identity, the
+/// control listener and the scheduler signal channel.
 struct Inherited {
     tls: Option<(Vec<u8>, Vec<u8>)>,
     listener: Option<OwnedFd>,
+    signals: Option<OwnedFd>,
 }
 
 static INHERITED: Mutex<Option<Inherited>> = Mutex::new(None);
@@ -113,7 +117,9 @@ impl LaunchDescriptors {
     /// invalid, or the descriptors were adopted before.
     pub fn adopt(self) -> Result<Adopted, String> {
         let bootstrap = receive_bootstrap(&self.channel)?;
-        drop(self.channel);
+        // The channel stays open for the scheduler's signals (see
+        // `take_signal_channel`), read without the bootstrap's time limit.
+        clear_receive_timeout(&self.channel)?;
         let bundle = read_bundle(bootstrap)?;
         if !matches!(bundle.boundary.listener, BoundaryListener::Unix { .. }) {
             return Err("an inherited control listener requires a Unix boundary listener".into());
@@ -130,6 +136,7 @@ impl LaunchDescriptors {
                 bundle.tls_private_key_pem.into_bytes(),
             )),
             listener: Some(self.listener),
+            signals: Some(self.channel),
         });
         Ok(Adopted {
             boundary: bundle.boundary,
@@ -148,6 +155,20 @@ pub(crate) fn take_tls() -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
 /// with path inputs. Taken once.
 pub(crate) fn take_listener() -> Result<Option<OwnedFd>, String> {
     take(|inherited| inherited.listener.take(), "control listener")
+}
+
+/// Whether this runtime adopted its inputs by descriptor, which only the
+/// Slurm task wrapper does: scheduler signal mode, where the scheduler owns
+/// the task's end.
+pub(crate) fn scheduler_mode() -> bool {
+    INHERITED.lock().is_ok_and(|slot| slot.is_some())
+}
+
+/// The launcher's end of the bootstrap channel, over which it relays the
+/// scheduler's signals one byte each (scheduler signal mode), or `None` when
+/// the runtime was started with path inputs. Taken once.
+pub(crate) fn take_signal_channel() -> Result<Option<OwnedFd>, String> {
+    take(|inherited| inherited.signals.take(), "scheduler signal channel")
 }
 
 fn take<T>(get: impl FnOnce(&mut Inherited) -> Option<T>, what: &str) -> Result<Option<T>, String> {
@@ -302,6 +323,31 @@ fn receive_bootstrap(channel: &OwnedFd) -> Result<OwnedFd, String> {
         return Err("the launcher must send exactly one bootstrap descriptor".into());
     }
     Ok(fds.remove(0))
+}
+
+#[allow(unsafe_code)]
+fn clear_receive_timeout(channel: &OwnedFd) -> Result<(), String> {
+    let none = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: SO_RCVTIMEO reads one initialized timeval.
+    let result = unsafe {
+        libc::setsockopt(
+            channel.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const none).cast(),
+            libc::socklen_t::try_from(size_of::<libc::timeval>()).map_err(|e| e.to_string())?,
+        )
+    };
+    if result < 0 {
+        return Err(format!(
+            "clear the bootstrap channel's receive timeout: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 #[allow(unsafe_code)]
