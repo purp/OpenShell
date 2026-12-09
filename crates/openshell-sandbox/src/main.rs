@@ -37,6 +37,17 @@ const BOOTSTRAP_INPUT_ROOT: &str = "/.openshell/bootstrap-input";
 const SANDBOX_RUNTIME_ROOT: &str = "/.openshell/runtime";
 #[cfg(target_os = "linux")]
 const SANDBOX_STATE_ROOT: &str = "/.openshell/state";
+/// MARS-6856 (not upstream, not the brokered-openshell prototype): the
+/// operator's peer-plane file for THIS sandbox. The Kubernetes driver puts it
+/// into the sandbox's own bootstrap Secret when the sandbox opted in, and the
+/// trusted bootstrap init container stages it next to the runtime binary.
+#[cfg(target_os = "linux")]
+const KUBERNETES_PEER_PLANE_SECRET_FILE: &str = "peer-plane.json";
+#[cfg(target_os = "linux")]
+const KUBERNETES_PEER_PLANE_FILE: &str = "/.openshell/runtime/peer-plane.json";
+/// Stands for the pod's own address, which is known only when the pod starts.
+#[cfg(target_os = "linux")]
+const POD_ADDRESS_TOKEN: &str = "@pod-ip";
 
 const CAPABILITY_PROBE_SUBCOMMAND: &str = "capability-probe";
 const CAPABILITY_PROBE_LAUNCH_SUBCOMMAND: &str = "capability-probe-launch";
@@ -82,7 +93,7 @@ fn install_peer_plane(path: &Path) -> Result<()> {
             path.display()
         ));
     }
-    let bytes = std::fs::read(path).into_diagnostic()?;
+    let bytes = substitute_pod_address(std::fs::read(path).into_diagnostic()?)?;
     let plane = openshell_sandbox::peer_plane::PeerPlane::from_bytes(&bytes)
         .map_err(|error| miette::miette!(error))?;
     let range =
@@ -95,6 +106,203 @@ fn install_peer_plane(path: &Path) -> Result<()> {
         ));
     }
     openshell_sandbox::peer_plane::install(plane).map_err(|error| miette::miette!(error))
+}
+
+/// MARS-6856 Kubernetes spike: replace the `@pod-ip` entry of a peer-plane
+/// file's `local_addresses` with the address this pod uses towards each peer
+/// network.
+#[cfg(target_os = "linux")]
+fn substitute_pod_address(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    substitute_pod_address_with(bytes, pod_address_towards)
+}
+
+/// `resolve(network)` gives the address this pod uses towards one peer
+/// network. Every peer network is asked, in the file's order, and every one
+/// must resolve: a pod without a route to a network it is told to peer with
+/// fails here, by name, and a pod needs no route to anything else (no default
+/// route, no route in an address family the peers do not use). The same
+/// address found for several networks is listed once. Bytes without the token
+/// are returned unchanged.
+#[cfg(target_os = "linux")]
+fn substitute_pod_address_with(
+    bytes: Vec<u8>,
+    resolve: impl Fn(&ipnet::IpNet) -> Result<std::net::IpAddr>,
+) -> Result<Vec<u8>> {
+    use miette::Context as _;
+    let mut file: serde_json::Value = serde_json::from_slice(&bytes)
+        .into_diagnostic()
+        .wrap_err("parse peer plane")?;
+    let Some(locals) = file
+        .get("local_addresses")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+    else {
+        return Ok(bytes);
+    };
+    if !locals.iter().any(|address| address == POD_ADDRESS_TOKEN) {
+        return Ok(bytes);
+    }
+    let mut resolved: Vec<std::net::IpAddr> = Vec::new();
+    let mut networks = 0_usize;
+    for network in file
+        .get("peer_networks")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let text = network
+            .as_str()
+            .ok_or_else(|| miette::miette!("peer plane peer_networks entries must be strings"))?;
+        let network = text
+            .parse::<ipnet::IpNet>()
+            .map_err(|error| miette::miette!("peer network {text}: {error}"))?
+            .trunc();
+        networks += 1;
+        let address = resolve(&network)
+            .map_err(|error| {
+                miette::miette!(
+                    "resolve the peer plane's {POD_ADDRESS_TOKEN} towards peer network {network}: {error}"
+                )
+            })?
+            .to_canonical();
+        if !resolved.contains(&address) {
+            resolved.push(address);
+        }
+    }
+    if networks == 0 {
+        return Err(miette::miette!(
+            "peer plane names no peer network to resolve {POD_ADDRESS_TOKEN} against"
+        ));
+    }
+    let mut substituted = Vec::with_capacity(locals.len() + resolved.len());
+    for address in locals {
+        if address == POD_ADDRESS_TOKEN {
+            substituted.extend(
+                resolved
+                    .iter()
+                    .map(|address| serde_json::Value::String(address.to_string())),
+            );
+        } else {
+            substituted.push(address);
+        }
+    }
+    file["local_addresses"] = serde_json::Value::Array(substituted);
+    serde_json::to_vec(&file).into_diagnostic()
+}
+
+/// An address inside `network` to aim a route lookup at: its first host
+/// address, or the network's own address when it has no host part (/31 and
+/// /32, /127 and /128). Never the all-zero host address of a wider network:
+/// on a directly connected IPv4 subnet the kernel treats that as a broadcast
+/// address and refuses to connect a plain socket to it.
+#[cfg(target_os = "linux")]
+fn route_probe_address(network: &ipnet::IpNet) -> std::net::IpAddr {
+    match network {
+        ipnet::IpNet::V4(network) => {
+            let base = u32::from(network.network());
+            let host = u32::from(network.prefix_len() < 31);
+            std::net::Ipv4Addr::from(base | host).into()
+        }
+        ipnet::IpNet::V6(network) => {
+            let base = u128::from(network.network());
+            let host = u128::from(network.prefix_len() < 127);
+            std::net::Ipv6Addr::from(base | host).into()
+        }
+    }
+}
+
+/// The address the kernel would use as the source of a connection to a peer
+/// network: the route that counts is the one to the peers, not a default
+/// route. A connected UDP socket sends nothing; it only makes the kernel
+/// choose.
+#[cfg(target_os = "linux")]
+fn pod_address_towards(network: &ipnet::IpNet) -> Result<std::net::IpAddr> {
+    let probe = std::net::SocketAddr::new(route_probe_address(network), 9);
+    let bind = match probe {
+        std::net::SocketAddr::V4(_) => {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        }
+        std::net::SocketAddr::V6(_) => {
+            std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        }
+    };
+    let socket = std::net::UdpSocket::bind(bind).map_err(|error| {
+        miette::miette!("open a socket to look up the route to {probe}: {error}")
+    })?;
+    socket
+        .connect(probe)
+        .map_err(|error| miette::miette!("no route to {probe}: {error}"))?;
+    Ok(socket.local_addr().into_diagnostic()?.ip())
+}
+
+/// The peer-plane file the Kubernetes bootstrap init container staged, when
+/// this runtime was launched by the Kubernetes driver (its bootstrap bundle is
+/// under the staging root) and the file is there. Any other launch path gets
+/// no peer plane from a fixed path: only `--peer-plane-config` applies.
+#[cfg(target_os = "linux")]
+fn kubernetes_staged_peer_plane(
+    bootstrap: &Path,
+    state_root: &Path,
+    staged: &Path,
+) -> Option<std::path::PathBuf> {
+    (bootstrap.starts_with(state_root.join("bootstrap")) && staged.is_file())
+        .then(|| staged.to_path_buf())
+}
+
+/// The peer-plane file of this launch: `--peer-plane-config` when given, else
+/// the file the Kubernetes bootstrap staged, else none.
+#[cfg(target_os = "linux")]
+fn selected_peer_plane(
+    explicit: Option<&Path>,
+    bootstrap: &Path,
+    state_root: &Path,
+    staged: &Path,
+) -> Option<std::path::PathBuf> {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| kubernetes_staged_peer_plane(bootstrap, state_root, staged))
+}
+
+/// Install the launch's peer plane, when it has one, and only then run the
+/// boundary. A peer plane that does not install stops the launch. `main`
+/// passes the fixed paths and the real `install_peer_plane` and
+/// `run_boundary`; the unit tests pass their own.
+#[cfg(target_os = "linux")]
+fn run_boundary_with_peer_plane(
+    args: &BoundaryArgs,
+    state_root: &Path,
+    staged: &Path,
+    install: impl FnOnce(&Path) -> Result<()>,
+    run: impl FnOnce(&Path, &str) -> Result<()>,
+) -> Result<()> {
+    if let Some(path) = selected_peer_plane(
+        args.peer_plane_config.as_deref(),
+        &args.bootstrap,
+        state_root,
+        staged,
+    ) {
+        install(&path)?;
+    }
+    run(&args.bootstrap, &args.log_level)
+}
+
+#[cfg(target_os = "linux")]
+fn boundary_main(args: &BoundaryArgs) -> Result<()> {
+    run_boundary_with_peer_plane(
+        args,
+        Path::new(SANDBOX_STATE_ROOT),
+        Path::new(KUBERNETES_PEER_PLANE_FILE),
+        install_peer_plane,
+        run_boundary,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boundary_main(args: &BoundaryArgs) -> Result<()> {
+    if let Some(path) = &args.peer_plane_config {
+        install_peer_plane(path)?;
+    }
+    run_boundary(&args.bootstrap, &args.log_level)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1643,6 +1851,15 @@ fn stage_kubernetes_bootstrap_at(source: &Path, runtime: &Path, state: &Path) ->
     copy_regular_file(&executable, &runtime_tmp, 0o500)?;
     fs::rename(&runtime_tmp, &runtime_final).into_diagnostic()?;
 
+    // MARS-6856: carry the peer-plane file of this sandbox, when its bootstrap
+    // Secret has one, into the runtime volume, which the workload cannot see
+    // (the Landlock baseline hides /.openshell). No file = no peer plane.
+    if source.join(KUBERNETES_PEER_PLANE_SECRET_FILE).exists() {
+        let peer_tmp = runtime.join(format!(".peer-plane.{nonce}"));
+        copy_projected_secret_file(source, KUBERNETES_PEER_PLANE_SECRET_FILE, &peer_tmp, 0o400)?;
+        fs::rename(&peer_tmp, runtime.join("peer-plane.json")).into_diagnostic()?;
+    }
+
     let bundle_tmp = state.join(format!(".bootstrap.{nonce}"));
     let bundle_final = state.join("bootstrap");
     fs::create_dir(&bundle_tmp).into_diagnostic()?;
@@ -1897,11 +2114,7 @@ fn main() -> Result<()> {
         return launch_capability_free(&raw_args[2..]);
     }
 
-    let args = BoundaryArgs::parse();
-    if let Some(path) = &args.peer_plane_config {
-        install_peer_plane(path)?;
-    }
-    run_boundary(&args.bootstrap, &args.log_level)
+    boundary_main(&BoundaryArgs::parse())
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -2021,6 +2234,409 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    // MARS-6856: the peer-plane file reaches the runtime through the bootstrap Secret of ITS sandbox.
+    fn projected_bootstrap_secret(root: &Path, extra: &[(&str, &str)]) -> std::path::PathBuf {
+        let source = root.join("input");
+        std::fs::create_dir(&source).unwrap();
+        let revision = source.join("..2026_11_29_00_00_00");
+        std::fs::create_dir(&revision).unwrap();
+        let names = KUBERNETES_BOOTSTRAP_SECRET_FILES
+            .iter()
+            .map(|name| (*name, "contents"))
+            .chain(extra.iter().copied());
+        for (name, contents) in names {
+            std::fs::write(revision.join(name), contents).unwrap();
+            std::os::unix::fs::symlink(format!("..data/{name}"), source.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(revision.file_name().unwrap(), source.join("..data")).unwrap();
+        source
+    }
+
+    /// Under UID or GID 0 the staging refuses to run; the test then asserts
+    /// that refusal (and nothing else) instead of passing vacuously.
+    fn staging_refused_as_root(source: &Path, runtime: &Path, state: &Path) -> bool {
+        if !(nix::unistd::geteuid().is_root() || nix::unistd::getegid().as_raw() == 0) {
+            return false;
+        }
+        let error = stage_kubernetes_bootstrap_at(source, runtime, state)
+            .expect_err("staging must refuse UID or GID 0")
+            .to_string();
+        assert!(error.contains("non-root"), "{error}");
+        assert!(!runtime.join("peer-plane.json").exists());
+        true
+    }
+
+    // Review round 1 (MR !3, Codex F9): the fixed-path file applies to a Kubernetes-bootstrapped runtime only.
+    #[test]
+    fn the_staged_peer_plane_applies_to_kubernetes_bootstrapped_runtimes_only() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let staged = root.path().join("runtime").join("peer-plane.json");
+        let kubernetes_bootstrap = state.join("bootstrap").join("boundary.json");
+        let docker_bootstrap = root
+            .path()
+            .join("channel")
+            .join("sandbox")
+            .join("bootstrap.json");
+
+        assert_eq!(
+            kubernetes_staged_peer_plane(&kubernetes_bootstrap, &state, &staged),
+            None,
+            "no file, no peer plane"
+        );
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, "{}").unwrap();
+        assert_eq!(
+            kubernetes_staged_peer_plane(&kubernetes_bootstrap, &state, &staged).as_deref(),
+            Some(staged.as_path())
+        );
+        assert_eq!(
+            kubernetes_staged_peer_plane(&docker_bootstrap, &state, &staged),
+            None,
+            "another launch path never loads the fixed-path file"
+        );
+    }
+
+    // Review round 1 (MR !3, Codex F5 and Claude F2): `@pod-ip` resolves in the families the peers use.
+    // Review round 2 (MR !3, Codex F08): one lookup per peer network, towards that network.
+    fn peer_plane_file_with_token(networks: &str) -> Vec<u8> {
+        format!(
+            "{{\"version\":1,\"local_addresses\":[\"@pod-ip\"],\"peer_networks\":[{networks}],\"port_range\":{{\"start\":32768,\"end\":60999}}}}"
+        )
+        .into_bytes()
+    }
+
+    fn local_addresses_of(bytes: &[u8]) -> serde_json::Value {
+        serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["local_addresses"].clone()
+    }
+
+    #[test]
+    fn pod_address_substitution_follows_the_peer_networks_families() {
+        let resolver = |network: &ipnet::IpNet| -> Result<std::net::IpAddr> {
+            Ok(match network {
+                ipnet::IpNet::V6(_) => "fd00:10:244::7".parse().unwrap(),
+                ipnet::IpNet::V4(_) => "100.65.3.4".parse().unwrap(),
+            })
+        };
+
+        assert_eq!(
+            local_addresses_of(
+                &substitute_pod_address_with(
+                    peer_plane_file_with_token("\"100.65.0.0/16\""),
+                    resolver
+                )
+                .unwrap()
+            ),
+            serde_json::json!(["100.65.3.4"])
+        );
+        assert_eq!(
+            local_addresses_of(
+                &substitute_pod_address_with(
+                    peer_plane_file_with_token("\"fd00:10:244::/56\""),
+                    resolver
+                )
+                .unwrap()
+            ),
+            serde_json::json!(["fd00:10:244::7"])
+        );
+        assert_eq!(
+            local_addresses_of(
+                &substitute_pod_address_with(
+                    peer_plane_file_with_token("\"100.65.0.0/16\",\"fd00:10:244::/56\""),
+                    resolver
+                )
+                .unwrap()
+            ),
+            serde_json::json!(["100.65.3.4", "fd00:10:244::7"])
+        );
+    }
+
+    // Review round 2 (MR !3, Codex F08): the pod's address is asked for towards each peer network itself,
+    // in the file's order; one address found twice is listed once; a network without a route fails by name.
+    #[test]
+    fn the_pod_address_is_resolved_towards_each_peer_network() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let resolver = |network: &ipnet::IpNet| -> Result<std::net::IpAddr> {
+            asked.borrow_mut().push(network.to_string());
+            Ok(if network.to_string() == "10.9.0.0/16" {
+                "10.9.1.2".parse().unwrap()
+            } else {
+                "100.65.3.4".parse().unwrap()
+            })
+        };
+        let out = substitute_pod_address_with(
+            peer_plane_file_with_token("\"100.65.7.9/16\",\"10.9.0.0/16\",\"100.66.0.0/16\""),
+            resolver,
+        )
+        .unwrap();
+
+        assert_eq!(
+            *asked.borrow(),
+            ["100.65.0.0/16", "10.9.0.0/16", "100.66.0.0/16"],
+            "one lookup per peer network, on the network's own address"
+        );
+        assert_eq!(
+            local_addresses_of(&out),
+            serde_json::json!(["100.65.3.4", "10.9.1.2"])
+        );
+
+        let only_the_first = |network: &ipnet::IpNet| -> Result<std::net::IpAddr> {
+            if network.to_string() == "100.65.0.0/16" {
+                Ok("100.65.3.4".parse().unwrap())
+            } else {
+                Err(miette::miette!("Network is unreachable"))
+            }
+        };
+        let error = substitute_pod_address_with(
+            peer_plane_file_with_token("\"100.65.0.0/16\",\"10.9.0.0/16\""),
+            only_the_first,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("10.9.0.0/16") && error.contains("unreachable"),
+            "{error}"
+        );
+    }
+
+    // Review round 2 (MR !3, Codex F08): the lookup aims inside the peer network, never at a fixed address.
+    #[test]
+    fn the_route_lookup_aims_at_a_host_address_inside_the_peer_network() {
+        for (network, probe) in [
+            ("100.65.0.0/16", "100.65.0.1"),
+            ("10.0.0.0/8", "10.0.0.1"),
+            ("10.1.2.2/31", "10.1.2.2"),
+            ("10.1.2.3/32", "10.1.2.3"),
+            ("fd00:10:244::/56", "fd00:10:244::1"),
+            ("fd00::2/127", "fd00::2"),
+            ("fd00::3/128", "fd00::3"),
+        ] {
+            let network: ipnet::IpNet = network.parse().unwrap();
+            let address = route_probe_address(&network);
+            assert_eq!(address.to_string(), probe, "{network}");
+            assert!(network.contains(&address), "{network} {address}");
+        }
+    }
+
+    // Review round 2 (MR !3, Codex F08): a real kernel lookup. Towards the loopback network the source
+    // is the loopback address on every host, whatever its default route is (or is not).
+    #[test]
+    fn the_pod_address_towards_a_network_is_the_kernels_source_address_for_it() {
+        let loopback: ipnet::IpNet = "127.0.0.0/8".parse().unwrap();
+        assert_eq!(
+            pod_address_towards(&loopback).unwrap().to_string(),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn an_ipv6_only_peer_plane_needs_no_ipv4_route() {
+        let v6_only = |network: &ipnet::IpNet| -> Result<std::net::IpAddr> {
+            match network {
+                ipnet::IpNet::V6(_) => Ok("fd00:10:244::7".parse().unwrap()),
+                ipnet::IpNet::V4(_) => Err(miette::miette!("Network is unreachable")),
+            }
+        };
+        let out = substitute_pod_address_with(
+            peer_plane_file_with_token("\"fd00:10:244::/56\""),
+            v6_only,
+        )
+        .unwrap();
+        assert_eq!(
+            local_addresses_of(&out),
+            serde_json::json!(["fd00:10:244::7"])
+        );
+
+        let error =
+            substitute_pod_address_with(peer_plane_file_with_token("\"100.65.0.0/16\""), v6_only)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("unreachable"), "{error}");
+    }
+
+    #[test]
+    fn a_peer_plane_without_the_token_is_passed_through_unchanged() {
+        let never = |_: &ipnet::IpNet| -> Result<std::net::IpAddr> { panic!("must not resolve") };
+        let bytes = b"{\"version\":1,\"local_addresses\":[\"100.65.3.4\"],\"peer_networks\":[\"100.65.0.0/16\"],\"port_range\":{\"start\":32768,\"end\":60999}}".to_vec();
+        assert_eq!(
+            substitute_pod_address_with(bytes.clone(), never).unwrap(),
+            bytes
+        );
+    }
+
+    // Review round 2 (MR !3, Claude F4): what `main` does with a launch's peer plane, with the install
+    // and the boundary replaced by recorders. Each returns the calls made, in order.
+    fn launch_calls(
+        bootstrap: &Path,
+        explicit: Option<&Path>,
+        state: &Path,
+        staged: &Path,
+        install_fails: bool,
+    ) -> (Vec<String>, Result<()>) {
+        let args = BoundaryArgs {
+            bootstrap: bootstrap.to_path_buf(),
+            log_level: "warn".to_string(),
+            peer_plane_config: explicit.map(Path::to_path_buf),
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = run_boundary_with_peer_plane(
+            &args,
+            state,
+            staged,
+            |path: &Path| {
+                calls
+                    .borrow_mut()
+                    .push(format!("install {}", path.display()));
+                if install_fails {
+                    Err(miette::miette!("refused"))
+                } else {
+                    Ok(())
+                }
+            },
+            |bootstrap: &Path, log_level: &str| {
+                calls
+                    .borrow_mut()
+                    .push(format!("run {} {log_level}", bootstrap.display()));
+                Ok(())
+            },
+        );
+        (calls.into_inner(), outcome)
+    }
+
+    #[test]
+    fn a_kubernetes_launch_installs_the_staged_peer_plane_before_the_boundary_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let staged = root.path().join("runtime").join("peer-plane.json");
+        let kubernetes_bootstrap = state.join("bootstrap").join("boundary.json");
+        let docker_bootstrap = root.path().join("channel").join("bootstrap.json");
+        let explicit = root.path().join("explicit.json");
+        let run_kubernetes = format!("run {} warn", kubernetes_bootstrap.display());
+
+        // No staged file: the boundary runs without a peer plane.
+        let (calls, outcome) = launch_calls(&kubernetes_bootstrap, None, &state, &staged, false);
+        outcome.unwrap();
+        assert_eq!(calls, [run_kubernetes.as_str()]);
+
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, "{}").unwrap();
+
+        // The staged file of a Kubernetes launch is installed first.
+        let (calls, outcome) = launch_calls(&kubernetes_bootstrap, None, &state, &staged, false);
+        outcome.unwrap();
+        assert_eq!(
+            calls,
+            [
+                format!("install {}", staged.display()),
+                run_kubernetes.clone()
+            ]
+        );
+
+        // `--peer-plane-config` wins over the staged file.
+        let (calls, outcome) = launch_calls(
+            &kubernetes_bootstrap,
+            Some(&explicit),
+            &state,
+            &staged,
+            false,
+        );
+        outcome.unwrap();
+        assert_eq!(
+            calls,
+            [format!("install {}", explicit.display()), run_kubernetes]
+        );
+
+        // Another launch path never loads the fixed-path file.
+        let (calls, outcome) = launch_calls(&docker_bootstrap, None, &state, &staged, false);
+        outcome.unwrap();
+        assert_eq!(calls, [format!("run {} warn", docker_bootstrap.display())]);
+
+        // A peer plane that does not install stops the launch: the boundary never runs.
+        let (calls, outcome) = launch_calls(&kubernetes_bootstrap, None, &state, &staged, true);
+        assert!(outcome.unwrap_err().to_string().contains("refused"));
+        assert_eq!(calls, [format!("install {}", staged.display())]);
+    }
+
+    // Review round 2 (MR !3, Claude F3): one table of operator peer planes, read by this test and by the
+    // Kubernetes driver's `the_gateway_accepts_only_peer_planes_the_runtime_accepts`. Each row says what
+    // the gateway's check and this runtime's parser decide; no row may be accepted by the gateway and
+    // refused here.
+    /// A row of `peer_plane_parity_cases.in`: networks, port range start and end, listen ports, the
+    /// gateway accepts, the runtime accepts.
+    type PeerPlaneCase<'a> = (&'a [&'a str], u16, u16, &'a [u16], bool, bool);
+
+    #[test]
+    fn the_runtime_decides_the_shared_peer_plane_cases_as_the_table_says() {
+        let cases: &[PeerPlaneCase<'_>] = &include!("peer_plane_parity_cases.in");
+        assert!(cases.len() >= 20, "the table was read");
+        for (networks, start, end, listen_ports, gateway_accepts, runtime_accepts) in cases {
+            assert!(
+                !*gateway_accepts || *runtime_accepts,
+                "{networks:?} {start}-{end} {listen_ports:?}: the gateway may not accept what the runtime refuses"
+            );
+            let file = serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "local_addresses": ["@pod-ip"],
+                "peer_networks": networks,
+                "port_range": {"start": start, "end": end},
+                "listen_ports": listen_ports,
+            }))
+            .unwrap();
+            let decided = substitute_pod_address_with(file, |network: &ipnet::IpNet| {
+                Ok(match network {
+                    ipnet::IpNet::V4(_) => "100.65.3.4".parse().unwrap(),
+                    ipnet::IpNet::V6(_) => "fd00:10:244::7".parse().unwrap(),
+                })
+            })
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                openshell_sandbox::peer_plane::PeerPlane::from_bytes(&bytes).map(drop)
+            });
+            assert_eq!(
+                decided.is_ok(),
+                *runtime_accepts,
+                "{networks:?} {start}-{end} {listen_ports:?}: {decided:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kubernetes_bootstrap_stages_the_peer_plane_file_from_the_secret() {
+        let root = tempfile::tempdir().unwrap();
+        let source =
+            projected_bootstrap_secret(root.path(), &[("peer-plane.json", "{\"version\":1}")]);
+        let runtime = root.path().join("runtime");
+        let state = root.path().join("state");
+
+        if staging_refused_as_root(&source, &runtime, &state) {
+            return;
+        }
+        stage_kubernetes_bootstrap_at(&source, &runtime, &state).unwrap();
+
+        let staged = runtime.join("peer-plane.json");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"{\"version\":1}");
+        assert_eq!(
+            std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert!(!state.join("bootstrap").join("peer-plane.json").exists());
+    }
+
+    #[test]
+    fn kubernetes_bootstrap_stages_no_peer_plane_file_without_one() {
+        let root = tempfile::tempdir().unwrap();
+        let source = projected_bootstrap_secret(root.path(), &[]);
+        let runtime = root.path().join("runtime");
+        let state = root.path().join("state");
+
+        if staging_refused_as_root(&source, &runtime, &state) {
+            return;
+        }
+        stage_kubernetes_bootstrap_at(&source, &runtime, &state).unwrap();
+
+        assert!(!runtime.join("peer-plane.json").exists());
     }
 
     #[test]

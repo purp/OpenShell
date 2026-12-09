@@ -1,0 +1,60 @@
+// MARS-6856: operator peer planes and what each side decides about them. One Rust expression, read with
+// `include!` by two unit tests: `the_runtime_decides_the_shared_peer_plane_cases_as_the_table_says` (this
+// crate, main.rs) and `the_gateway_accepts_only_peer_planes_the_runtime_accepts` (openshell-driver-kubernetes,
+// config.rs). Columns: peer networks, port range start, port range end, listen ports, the gateway's check
+// (`KubernetesPeerPlaneConfig::validate`) accepts, this runtime's parser (`PeerPlane::from_bytes`) accepts.
+// No row may have the gateway accept what the runtime refuses; the gateway may be stricter.
+// Not in the table, because it depends on the pod and not on the plane: the runtime also wants the pod's
+// net.ipv4.ip_local_port_range inside the port range.
+[
+    (&["100.65.0.0/16"][..], 32768, 60999, &[6817, 29500][..], true, true),
+    (&["100.65.0.0/16", "fd00::/48"][..], 32768, 60999, &[6817][..], true, true),
+    (&["10.0.0.0/8"][..], 1024, 65535, &[][..], true, true),
+    // link-local networks: the runtime's parser takes them, the gateway refuses them (review round 3, Codex F11)
+    (&["fe80::/64"][..], 32768, 60999, &[][..], false, true),
+    (&["169.254.0.0/16"][..], 32768, 60999, &[][..], false, true),
+    (&["fd00::/32"][..], 32768, 60999, &[1024][..], true, true),
+    (&["100.65.0.0/32"][..], 32768, 60999, &[6817][..], true, true),
+    (&["100.65.0.0/16"][..], 1024, 1024, &[][..], true, true),
+    // Host bits set: the runtime truncates to the network; so does the gateway before it judges it.
+    (&["100.65.7.9/16"][..], 32768, 60999, &[6817][..], true, true),
+    (&[][..], 32768, 60999, &[][..], false, false),
+    (&["not-a-network"][..], 32768, 60999, &[][..], false, false),
+    (&["100.65.0.0"][..], 32768, 60999, &[][..], false, false),
+    (&["100.65.0.0/33"][..], 32768, 60999, &[][..], false, false),
+    (&["0.0.0.0/0"][..], 32768, 60999, &[][..], false, false),
+    (&["10.0.0.0/7"][..], 32768, 60999, &[][..], false, false),
+    (&["fd00::/16"][..], 32768, 60999, &[][..], false, false),
+    (&["127.0.0.0/8"][..], 32768, 60999, &[][..], false, false),
+    (&["224.0.0.0/8"][..], 32768, 60999, &[][..], false, false),
+    (&["0.0.0.0/8"][..], 32768, 60999, &[][..], false, false),
+    (&["::/32"][..], 32768, 60999, &[][..], false, false),
+    (&["::1/128"][..], 32768, 60999, &[][..], false, false),
+    (&["ff02::/32"][..], 32768, 60999, &[][..], false, false),
+    (&["255.255.255.255/32"][..], 32768, 60999, &[][..], false, false),
+    // Review round 2 (MR !3, Claude F3): written with host bits, these are networks the runtime refuses.
+    (&["0.0.0.1/8"][..], 32768, 60999, &[][..], false, false),
+    (&["127.0.0.1/8"][..], 32768, 60999, &[][..], false, false),
+    // Review round 2 (MR !3, Codex F09): ::ffff:192.0.2.7/24 is an IPv6 network shorter than /32.
+    (&["::ffff:c000:207/24"][..], 32768, 60999, &[][..], false, false),
+    // An IPv4-mapped IPv6 network the runtime takes (::ffff:10.0.0.0/104): the gateway wants it written
+    // as the IPv4 network it means.
+    (&["::ffff:a00:0/104"][..], 32768, 60999, &[6817][..], false, true),
+    (&["100.65.0.0/16", "127.0.0.0/8"][..], 32768, 60999, &[][..], false, false),
+    (&["100.65.0.0/16"][..], 60999, 32768, &[][..], false, false),
+    (&["100.65.0.0/16"][..], 0, 60999, &[][..], false, false),
+    (&["100.65.0.0/16"][..], 1000, 60999, &[][..], false, false),
+    (&["100.65.0.0/16"][..], 32768, 60999, &[6817, 22][..], false, false),
+    // 24 single listen ports and the range fold into 25 NetworkPolicy port entries: the gateway's own cap.
+    (
+        &["100.65.0.0/16"][..],
+        32768,
+        60999,
+        &[
+            2000, 2002, 2004, 2006, 2008, 2010, 2012, 2014, 2016, 2018, 2020, 2022, 2024, 2026, 2028, 2030,
+            2032, 2034, 2036, 2038, 2040, 2042, 2044, 2046,
+        ][..],
+        false,
+        true,
+    ),
+]
