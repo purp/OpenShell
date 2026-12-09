@@ -24,6 +24,8 @@ pub(crate) mod delegated;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "linux")]
+pub mod launch_fd;
+#[cfg(target_os = "linux")]
 pub mod main_session;
 #[cfg(target_os = "linux")]
 pub mod managed_children;
@@ -82,6 +84,21 @@ pub fn run(
     qualification: RuntimeQualification,
 ) -> miette::Result<()> {
     boundary_server::run_boundary(config_path, qualification)
+        .map_err(|error| miette::miette!(error))
+}
+
+/// Run the boundary from a configuration adopted by descriptor
+/// (brokered-openshell prototype; see [`launch_fd`]).
+///
+/// # Errors
+///
+/// As [`run`].
+#[cfg(target_os = "linux")]
+pub fn run_inherited(
+    config: openshell_sandbox_backend::boundary_protocol::BoundaryConfig,
+    qualification: RuntimeQualification,
+) -> miette::Result<()> {
+    boundary_server::run_boundary_inherited(config, qualification)
         .map_err(|error| miette::miette!(error))
 }
 

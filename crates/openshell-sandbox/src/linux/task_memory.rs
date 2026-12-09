@@ -11,7 +11,7 @@
 
 use std::io;
 use std::mem::size_of;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd as _, RawFd};
 use std::os::unix::fs::FileExt as _;
 
 /// Maximum number of task-memory bytes copied by one operation.
@@ -103,7 +103,9 @@ fn read_exact_from_proc_mem(tid: u32, address: u64, destination: &mut [u8]) -> i
 /// writes it.
 ///
 /// Call this only from a single-threaded probe process. The child executes
-/// raw, allocation-free syscalls between `fork` and `_exit`.
+/// raw, allocation-free syscalls between `fork` and `_exit`. The child is a
+/// copy of this process's memory and becomes dumpable, so call this before
+/// the process holds any secret (brokered-openshell prototype note).
 pub fn probe_child_access() -> io::Result<()> {
     const INITIAL: u64 = 0x1122_3344_5566_7788;
     // SAFETY: mmap creates one private anonymous page owned by this process.
@@ -139,6 +141,15 @@ pub fn probe_child_access() -> io::Result<()> {
         }
     };
 
+    // brokered-openshell prototype: the child keeps only standard I/O and the
+    // two eventfds. A fork keeps close-on-exec descriptors, and this child
+    // becomes dumpable, so a launcher channel or control listener held by the
+    // parent would otherwise be open in a process the same user can inspect.
+    let keep = {
+        let (ready_fd, proceed_fd) = (ready.as_raw_fd(), proceed.as_raw_fd());
+        (ready_fd.min(proceed_fd), ready_fd.max(proceed_fd))
+    };
+
     // SAFETY: the caller promises this probe process is single-threaded. The
     // child performs only raw syscalls and memory operations before `_exit`.
     let child = unsafe { libc::fork() };
@@ -155,7 +166,8 @@ pub fn probe_child_access() -> io::Result<()> {
         // SAFETY: these calls use live inherited eventfds and scalar prctl
         // arguments. No Rust cleanup runs in the child.
         unsafe {
-            if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) < 0
+            if !close_inherited(keep)
+                || libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) < 0
                 || write_eventfd(&ready).is_err()
                 || read_eventfd(&proceed).is_err()
             {
@@ -201,6 +213,32 @@ pub fn probe_child_access() -> io::Result<()> {
     // SAFETY: mapping is the live region returned above and no child remains.
     unsafe { libc::munmap(mapping, size_of::<u64>()) };
     outcome
+}
+
+/// Close every descriptor from 3 up except `keep.0` and `keep.1`
+/// (`3 <= keep.0 < keep.1`), with raw `close_range` calls only, so it is safe
+/// between `fork` and `_exit`. Fails closed where `close_range` is missing.
+///
+/// # Safety
+///
+/// Only for a forked child that ends with `_exit`: it closes descriptors that
+/// objects inherited from the parent still own.
+#[allow(unsafe_code)]
+unsafe fn close_inherited(keep: (RawFd, RawFd)) -> bool {
+    let (Ok(low), Ok(high)) = (u32::try_from(keep.0), u32::try_from(keep.1)) else {
+        return false;
+    };
+    if low < 3 || high <= low {
+        return false;
+    }
+    for (first, last) in [(3, low - 1), (low + 1, high - 1), (high + 1, u32::MAX)] {
+        // SAFETY: close_range takes two scalars and a flag; it only closes
+        // descriptors of this process.
+        if first <= last && unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } < 0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn read_eventfd(fd: impl AsFd) -> io::Result<()> {

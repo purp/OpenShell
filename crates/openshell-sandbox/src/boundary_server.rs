@@ -246,23 +246,49 @@ mod linux {
         config_path: &Path,
         qualification: crate::RuntimeQualification,
     ) -> Result<(), String> {
+        run_boundary_from(
+            || {
+                let bytes = std::fs::read(config_path).map_err(|error| {
+                    format!("read boundary config {}: {error}", config_path.display())
+                })?;
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    format!("decode boundary config {}: {error}", config_path.display())
+                })
+            },
+            || {
+                std::fs::remove_file(config_path).map_err(|error| {
+                    format!("consume boundary config {}: {error}", config_path.display())
+                })
+            },
+            qualification,
+        )
+    }
+
+    /// A configuration adopted by descriptor (brokered-openshell prototype):
+    /// it was consumed when its descriptor was read and closed.
+    pub fn run_boundary_inherited(
+        config: BoundaryConfig,
+        qualification: crate::RuntimeQualification,
+    ) -> Result<(), String> {
+        run_boundary_from(|| Ok(config), || Ok(()), qualification)
+    }
+
+    fn run_boundary_from(
+        load: impl FnOnce() -> Result<BoundaryConfig, String>,
+        consume: impl FnOnce() -> Result<(), String>,
+        qualification: crate::RuntimeQualification,
+    ) -> Result<(), String> {
         install_boundary_signal_handlers()?;
         make_boundary_nondumpable()?;
         disable_core_dumps()?;
-        let bytes = std::fs::read(config_path)
-            .map_err(|error| format!("read boundary config {}: {error}", config_path.display()))?;
-        let config: BoundaryConfig = serde_json::from_slice(&bytes).map_err(|error| {
-            format!("decode boundary config {}: {error}", config_path.display())
-        })?;
+        let config = load()?;
         validate_config(&config)?;
         validate_runtime_resource_claims(&config)?;
         validate_running_identity(
             &config.workload_identity,
             allows_runtime_supplementary_groups(&config),
         )?;
-        std::fs::remove_file(config_path).map_err(|error| {
-            format!("consume boundary config {}: {error}", config_path.display())
-        })?;
+        consume()?;
         crate::process::install_boundary_user_environment(config.child_env.clone())?;
         crate::sandbox::apply_supervisor_startup_hardening()
             .map_err(|error| format!("install sandbox process prelude: {error}"))?;
@@ -4829,11 +4855,24 @@ mod linux {
                     })
                 }
                 BoundaryListenerConfig::Unix { socket_path, tls } => {
-                    remove_owned_stale_control_socket(socket_path)?;
-                    let listener = std::os::unix::net::UnixListener::bind(socket_path)?;
-                    // Mutual TLS makes a same-UID pathname replacement a
-                    // detectable denial of service rather than impersonation.
-                    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666))?;
+                    // brokered-openshell prototype: a listener inherited by
+                    // descriptor replaces binding the configured path.
+                    let listener = match crate::launch_fd::take_listener()
+                        .map_err(io::Error::other)?
+                    {
+                        Some(inherited) => std::os::unix::net::UnixListener::from(inherited),
+                        None => {
+                            remove_owned_stale_control_socket(socket_path)?;
+                            let listener = std::os::unix::net::UnixListener::bind(socket_path)?;
+                            // Mutual TLS makes a same-UID pathname replacement a
+                            // detectable denial of service rather than impersonation.
+                            std::fs::set_permissions(
+                                socket_path,
+                                std::fs::Permissions::from_mode(0o666),
+                            )?;
+                            listener
+                        }
+                    };
                     listener.set_nonblocking(true)?;
                     let server_config = Arc::new(load_tls_server_config(tls)?);
                     Ok(Self::Unix {
@@ -5105,7 +5144,16 @@ mod linux {
         tls: &openshell_sandbox_backend::boundary_protocol::SandboxTlsServerConfig,
     ) -> io::Result<rustls::ServerConfig> {
         openshell_crypto::tls::ensure_default_provider();
-        let certificate_bytes = std::fs::read(&tls.certificate_chain_path)?;
+        // brokered-openshell prototype: an identity inherited by descriptor
+        // replaces the files, and there is nothing to unlink.
+        let inherited = crate::launch_fd::take_tls().map_err(io::Error::other)?;
+        let (certificate_bytes, private_key_bytes) = match &inherited {
+            Some((certificate, key)) => (certificate.clone(), key.clone()),
+            None => (
+                std::fs::read(&tls.certificate_chain_path)?,
+                std::fs::read(&tls.private_key_path)?,
+            ),
+        };
         let certificates = CertificateDer::pem_reader_iter(&mut certificate_bytes.as_slice())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -5115,7 +5163,6 @@ mod linux {
                 "boundary TLS certificate chain contains no certificates",
             ));
         }
-        let private_key_bytes = std::fs::read(&tls.private_key_path)?;
         let private_key = PrivateKeyDer::pem_reader_iter(&mut private_key_bytes.as_slice())
             .next()
             .transpose()
@@ -5139,8 +5186,10 @@ mod linux {
         .with_single_cert(certificates, private_key)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         config.alpn_protocols = vec![b"h2".to_vec()];
-        for path in [&tls.certificate_chain_path, &tls.private_key_path] {
-            std::fs::remove_file(path)?;
+        if inherited.is_none() {
+            for path in [&tls.certificate_chain_path, &tls.private_key_path] {
+                std::fs::remove_file(path)?;
+            }
         }
         Ok(config)
     }
@@ -10954,6 +11003,15 @@ pub fn run_boundary(
     qualification: crate::RuntimeQualification,
 ) -> Result<(), String> {
     linux::run_boundary(config_path, qualification)
+}
+
+/// See [`crate::launch_fd`] (brokered-openshell prototype).
+#[cfg(target_os = "linux")]
+pub fn run_boundary_inherited(
+    config: openshell_sandbox_backend::boundary_protocol::BoundaryConfig,
+    qualification: crate::RuntimeQualification,
+) -> Result<(), String> {
+    linux::run_boundary_inherited(config, qualification)
 }
 
 #[cfg(not(target_os = "linux"))]

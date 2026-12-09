@@ -56,8 +56,22 @@ const LINUX_SIGNAL_LIMIT: i32 = 65;
 #[command(about = "OpenShell in-workload isolation boundary")]
 struct BoundaryArgs {
     /// Protected one-use bootstrap configuration staged by the driver.
-    #[arg(long)]
-    bootstrap: std::path::PathBuf,
+    #[arg(long, required_unless_present = "bootstrap_fd", conflicts_with = "bootstrap_fd")]
+    bootstrap: Option<std::path::PathBuf>,
+
+    /// Inherited sealed memfd with the boundary configuration, TLS identity
+    /// and peer plane (brokered-openshell prototype; not an upstream option).
+    #[arg(
+        long,
+        requires = "control_listener_fd",
+        conflicts_with = "peer_plane_config"
+    )]
+    bootstrap_fd: Option<i32>,
+
+    /// Inherited listening Unix socket for supervisor connections
+    /// (brokered-openshell prototype; not an upstream option).
+    #[arg(long, requires = "bootstrap_fd")]
+    control_listener_fd: Option<i32>,
 
     /// Log level (trace, debug, info, warn, error).
     #[arg(long, default_value = "warn", env = openshell_core::sandbox_env::LOG_LEVEL)]
@@ -82,8 +96,13 @@ fn install_peer_plane(path: &Path) -> Result<()> {
             path.display()
         ));
     }
-    let bytes = std::fs::read(path).into_diagnostic()?;
-    let plane = openshell_sandbox::peer_plane::PeerPlane::from_bytes(&bytes)
+    install_peer_plane_bytes(&std::fs::read(path).into_diagnostic()?)
+}
+
+/// As [`install_peer_plane`], for a plane adopted by descriptor.
+#[cfg(target_os = "linux")]
+fn install_peer_plane_bytes(bytes: &[u8]) -> Result<()> {
+    let plane = openshell_sandbox::peer_plane::PeerPlane::from_bytes(bytes)
         .map_err(|error| miette::miette!(error))?;
     let range =
         std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").into_diagnostic()?;
@@ -149,8 +168,26 @@ struct QualificationReport {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 fn qualify_runtime() -> Result<(openshell_sandbox::RuntimeQualification, QualificationReport)> {
+    qualify_resources(qualify_process()?)
+}
+
+/// The probes that need no launch input (brokered-openshell prototype split;
+/// upstream runs both halves together, before it reads the bootstrap). The
+/// task-memory probe forks a child that makes itself dumpable without exec,
+/// so callers run this half before the process holds any secret.
+#[cfg(target_os = "linux")]
+struct ProcessQualification {
+    uid: u32,
+    gid: u32,
+    task_memory_copy: bool,
+    landlock_abi: u32,
+    notification: openshell_sandbox::linux::seccomp_notify::NotificationProbeReport,
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn qualify_process() -> Result<ProcessQualification> {
     use miette::Context as _;
 
     let uid = nix::unistd::geteuid().as_raw();
@@ -205,6 +242,31 @@ fn qualify_runtime() -> Result<(openshell_sandbox::RuntimeQualification, Qualifi
     let notification = openshell_sandbox::linux::seccomp_notify::probe_notification_api()
         .into_diagnostic()
         .wrap_err("seccomp notification probe")?;
+    Ok(ProcessQualification {
+        uid,
+        gid,
+        task_memory_copy,
+        landlock_abi,
+        notification,
+    })
+}
+
+/// The probes that depend on the selected DNS relay, which the peer plane can
+/// change. Their probe children re-execute the runtime, so none of them holds
+/// a copy of this process's memory once it can be observed.
+#[cfg(target_os = "linux")]
+fn qualify_resources(
+    process: ProcessQualification,
+) -> Result<(openshell_sandbox::RuntimeQualification, QualificationReport)> {
+    use miette::Context as _;
+
+    let ProcessQualification {
+        uid,
+        gid,
+        task_memory_copy,
+        landlock_abi,
+        notification,
+    } = process;
     probe_socket_virtualization().wrap_err("socket virtualization probe")?;
     openshell_sandbox::linux::socket_confinement::probe_loopback_confinement()
         .into_diagnostic()
@@ -309,7 +371,10 @@ fn probe_landlock_allow_deny() -> Result<()> {
         std::fs::create_dir(&denied).into_diagnostic()?;
         std::fs::write(allowed.join("sentinel"), b"allowed").into_diagnostic()?;
         std::fs::write(denied.join("sentinel"), b"denied").into_diagnostic()?;
-        let status = std::process::Command::new(std::env::current_exe().into_diagnostic()?)
+        // brokered-openshell prototype: /proc/self/exe, not current_exe(), so
+        // the probe also runs when the runtime was started from a descriptor
+        // whose path this mount namespace cannot see.
+        let status = std::process::Command::new("/proc/self/exe")
             .arg(CAPABILITY_LANDLOCK_CHILD_SUBCOMMAND)
             .arg(&allowed)
             .arg(&denied)
@@ -467,9 +532,8 @@ fn probe_socket_virtualization() -> Result<()> {
         })
         .into_diagnostic()?;
 
-    let executable = std::env::current_exe()
-        .into_diagnostic()
-        .wrap_err("resolve socket probe executable")?;
+    // brokered-openshell prototype: see the Landlock probe.
+    let executable = std::path::PathBuf::from("/proc/self/exe");
     let sandbox_tgid = std::process::id();
     // The probe listener below notifies only socket calls, so no broker checks
     // scheduling or limit targets for this child.
@@ -1836,7 +1900,7 @@ fn seed_kubernetes_workspace() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
+fn init_boundary_logging(log_level: &str) {
     let console_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
     let _ = tracing_subscriber::registry()
@@ -1848,12 +1912,40 @@ fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
             .with_filter(console_filter),
         )
         .try_init();
+}
+
+#[cfg(target_os = "linux")]
+fn run_boundary(bootstrap: &Path, log_level: &str) -> Result<()> {
+    init_boundary_logging(log_level);
     let (qualification, _) = qualify_runtime()?;
     openshell_sandbox::run(bootstrap, qualification)
 }
 
+/// Launch inputs by descriptor (brokered-openshell prototype): harden and take
+/// both descriptors before any thread or probe child starts, run the process
+/// probes while no secret is held, then read the bundle, install its peer
+/// plane and run the probes that depend on it.
+#[cfg(target_os = "linux")]
+fn run_inherited_boundary(bootstrap_fd: i32, listener_fd: i32, log_level: &str) -> Result<()> {
+    let descriptors = openshell_sandbox::launch_fd::take_descriptors(bootstrap_fd, listener_fd)
+        .map_err(|error| miette::miette!(error))?;
+    init_boundary_logging(log_level);
+    let process = qualify_process()?;
+    let adopted = descriptors.adopt().map_err(|error| miette::miette!(error))?;
+    if let Some(plane) = &adopted.peer_plane {
+        install_peer_plane_bytes(plane)?;
+    }
+    let (qualification, _) = qualify_resources(process)?;
+    openshell_sandbox::run_inherited(adopted.boundary, qualification)
+}
+
 #[cfg(not(target_os = "linux"))]
 fn run_boundary(_bootstrap: &Path, _log_level: &str) -> Result<()> {
+    Err(miette::miette!("openshell-sandbox requires Linux"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_inherited_boundary(_bootstrap_fd: i32, _listener_fd: i32, _log_level: &str) -> Result<()> {
     Err(miette::miette!("openshell-sandbox requires Linux"))
 }
 
@@ -1898,10 +1990,16 @@ fn main() -> Result<()> {
     }
 
     let args = BoundaryArgs::parse();
+    if let (Some(bootstrap), Some(listener)) = (args.bootstrap_fd, args.control_listener_fd) {
+        return run_inherited_boundary(bootstrap, listener, &args.log_level);
+    }
     if let Some(path) = &args.peer_plane_config {
         install_peer_plane(path)?;
     }
-    run_boundary(&args.bootstrap, &args.log_level)
+    let bootstrap = args
+        .bootstrap
+        .ok_or_else(|| miette::miette!("--bootstrap or --bootstrap-fd is required"))?;
+    run_boundary(&bootstrap, &args.log_level)
 }
 
 #[cfg(all(test, target_os = "linux"))]
