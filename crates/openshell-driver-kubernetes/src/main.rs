@@ -194,6 +194,17 @@ struct Args {
     #[arg(long, env = "OPENSHELL_NAT64_PREFIXES", value_delimiter = ',')]
     nat64_prefixes: Vec<String>,
 
+    /// Look for a node with an allocatable GPU before accepting a GPU
+    /// sandbox. `false` lets a cluster autoscaler add the host.
+    #[arg(long, env = "OPENSHELL_K8S_GPU_CAPACITY_PRECHECK", default_value = "true", action = clap::ArgAction::Set)]
+    gpu_capacity_precheck: bool,
+
+    /// The operator's peer plane for sandboxes that ask for it: a TOML file
+    /// with the keys of the gateway's `[openshell.drivers.kubernetes.peer_plane]`
+    /// table (`networks`, `port_range`, `listen_ports`). Omitted: no peer plane.
+    #[arg(long, env = "OPENSHELL_K8S_PEER_PLANE_CONFIG")]
+    peer_plane_config: Option<PathBuf>,
+
     #[arg(long, env = "OPENSHELL_ENABLE_USER_NAMESPACES")]
     enable_user_namespaces: bool,
 
@@ -344,6 +355,14 @@ async fn main() -> Result<()> {
                 .unwrap_or_default(),
             sandbox_uid: args.sandbox_uid,
             sandbox_gid: args.sandbox_gid,
+            // A gateway reads the table from its own configuration; the standalone binary from a file.
+            peer_plane: args
+                .peer_plane_config
+                .as_deref()
+                .map(peer_plane_from_file)
+                .transpose()
+                .map_err(|error| miette::miette!("{error}"))?,
+            gpu_capacity_precheck: args.gpu_capacity_precheck,
         },
         shutdown_rx,
         None,
@@ -389,8 +408,73 @@ async fn main() -> Result<()> {
     }
 }
 
+/// The operator's peer plane from a TOML file (`--peer-plane-config`): the
+/// same keys the gateway's table has. Its values are checked where the
+/// gateway checks its own, in `validate_configuration`.
+fn peer_plane_from_file(
+    path: &std::path::Path,
+) -> Result<openshell_driver_kubernetes::config::KubernetesPeerPlaneConfig, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "cannot read the peer plane file {}: {error}",
+            path.display()
+        )
+    })?;
+    peer_plane_from_toml(&text)
+        .map_err(|error| format!("the peer plane file {}: {error}", path.display()))
+}
+
+fn peer_plane_from_toml(
+    text: &str,
+) -> Result<openshell_driver_kubernetes::config::KubernetesPeerPlaneConfig, String> {
+    toml::from_str(text).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
+
+    // Review round 3 (MR !3, Codex F13): the standalone driver takes both operator switches.
+    #[test]
+    fn the_standalone_driver_takes_the_operator_switches() {
+        let plane = peer_plane_from_toml(
+            "networks = [\"100.65.0.0/16\"]\nlisten_ports = [6817, 29500]\n[port_range]\nstart = 32768\nend = 60999\n",
+        )
+        .unwrap();
+        assert_eq!(plane.networks, ["100.65.0.0/16"]);
+        assert_eq!(plane.listen_ports, [6817, 29500]);
+        assert_eq!(
+            (plane.port_range.start, plane.port_range.end),
+            (32768, 60999)
+        );
+        assert!(plane.validate().is_ok());
+        assert!(
+            peer_plane_from_toml("networks = [\"100.65.0.0/16\"]\n").is_err(),
+            "port_range is required"
+        );
+        assert!(
+            peer_plane_from_toml("networks = []\nport = 1\n").is_err(),
+            "unknown keys are refused"
+        );
+        assert!(
+            peer_plane_from_file(std::path::Path::new("/nonexistent/peer-plane.toml")).is_err()
+        );
+
+        let args = Args::try_parse_from([
+            "openshell-driver-kubernetes",
+            "--gpu-capacity-precheck",
+            "false",
+            "--peer-plane-config",
+            "/tmp/p.toml",
+        ])
+        .unwrap();
+        assert!(!args.gpu_capacity_precheck);
+        assert_eq!(
+            args.peer_plane_config.as_deref(),
+            Some(std::path::Path::new("/tmp/p.toml"))
+        );
+        let defaults = Args::try_parse_from(["openshell-driver-kubernetes"]).unwrap();
+        assert!(defaults.gpu_capacity_precheck && defaults.peer_plane_config.is_none());
+    }
     #[test]
     fn bootstrap_timeout_arguments_reject_invalid_values() {
         let defaults = Args::try_parse_from(["openshell-driver-kubernetes"]).unwrap();

@@ -134,6 +134,10 @@ const ANNOTATION_SANDBOX_RUNTIME_CONTROL_POLICY_GENERATION: &str =
 /// `ConfigMap` generation. The digest is intentionally not truncated here even
 /// though the object name uses stable, DNS-safe hash prefixes.
 const ANNOTATION_ADDITIONAL_CA_GENERATION: &str = "openshell.ai/additional-ca-generation";
+/// MARS-6856: the Sandbox's own record that its request asked for the
+/// operator's peer plane (`pod.peer_plane`). Present with the value `true`,
+/// or absent.
+const ANNOTATION_SANDBOX_PEER_PLANE_REQUEST: &str = "openshell.ai/sandbox-peer-plane-request";
 const ADDITIONAL_CA_CONFIG_MAP_PREFIX: &str = "openshell-additional-ca-";
 const ADDITIONAL_CA_DATA_KEY: &str = "ca.crt";
 
@@ -716,6 +720,7 @@ impl KubernetesSandboxDriverConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
+        validate_shm_size(&self.pod.shm_size)?;
         validate_kubernetes_driver_volumes(&self.volumes)?;
         validate_kubernetes_driver_volume_mounts(
             &self.volumes,
@@ -733,6 +738,399 @@ impl KubernetesSandboxDriverConfig {
     }
 }
 
+/// `shm_size` is a positive whole number of `Ki`, `Mi` or `Gi` whose size in
+/// bytes Kubernetes can hold as a quantity: less than 2^63 bytes (8 Ei).
+/// The limit is on the size, not on how it is written: `1073741824Ki` and
+/// `1024Gi` are the same size and both pass.
+fn validate_shm_size(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let bytes = [("Ki", 1_u64 << 10), ("Mi", 1 << 20), ("Gi", 1 << 30)]
+        .into_iter()
+        .find_map(|(suffix, unit)| value.strip_suffix(suffix).map(|digits| (digits, unit)))
+        .filter(|(digits, _)| {
+            !digits.is_empty()
+                && !digits.starts_with('0')
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .and_then(|(digits, unit)| digits.parse::<u64>().ok()?.checked_mul(unit))
+        .filter(|bytes| i64::try_from(*bytes).is_ok());
+    if bytes.is_some() {
+        Ok(())
+    } else {
+        Err(format!(
+            "pod.shm_size {value:?} must be a positive whole number followed by Ki, Mi or Gi, and less than 8Ei in all"
+        ))
+    }
+}
+
+/// A sandbox may opt in to the peer plane only where the operator defined one.
+fn validate_peer_plane_request(
+    requested: bool,
+    operator: Option<&crate::config::KubernetesPeerPlaneConfig>,
+) -> Result<(), String> {
+    if requested && operator.is_none() {
+        return Err(
+            "pod.peer_plane was requested, but this gateway defines no peer_plane".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The driver looks for a node that offers a GPU before it accepts a GPU
+/// sandbox, unless the operator turned the check off.
+fn gpu_capacity_precheck_applies(config: &KubernetesComputeConfig, gpu_requested: bool) -> bool {
+    gpu_requested && config.gpu_capacity_precheck
+}
+
+/// The admitted workload Pod's `agent` container asks for at least one GPU.
+/// A GPU on another container is that container's, not the sandbox's.
+fn workload_pod_requests_gpu(pod: &Pod) -> bool {
+    pod.spec.as_ref().is_some_and(|spec| {
+        spec.containers
+            .iter()
+            .filter(|container| container.name == "agent")
+            .any(|container| {
+                container.resources.as_ref().is_some_and(|resources| {
+                    [resources.limits.as_ref(), resources.requests.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|quantities| quantities.get(GPU_RESOURCE_NAME))
+                        .any(|quantity| quantity_is_positive(&quantity.0))
+                })
+            })
+    })
+}
+
+/// Whether a Kubernetes quantity is well formed and greater than zero.
+///
+/// An admitted Pod carries a quantity as the user wrote it: one GPU may read
+/// `1`, `1e0` or `1000m`, a thousand `1k`. Only the sign and a non-zero digit
+/// matter here; the API server has already refused a fractional GPU.
+fn quantity_is_positive(quantity: &str) -> bool {
+    let unsigned = quantity.strip_prefix('+').unwrap_or(quantity);
+    let number_length = unsigned
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit() || *byte == b'.')
+        .count();
+    let (number, suffix) = unsigned.split_at(number_length);
+    let well_formed_number =
+        number.bytes().any(|byte| byte.is_ascii_digit()) && number.matches('.').count() <= 1;
+    let well_formed_suffix = matches!(
+        suffix,
+        "" | "n"
+            | "u"
+            | "m"
+            | "k"
+            | "M"
+            | "G"
+            | "T"
+            | "P"
+            | "E"
+            | "Ki"
+            | "Mi"
+            | "Gi"
+            | "Ti"
+            | "Pi"
+            | "Ei"
+    ) || suffix.strip_prefix(['e', 'E']).is_some_and(|exponent| {
+        let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    well_formed_number
+        && well_formed_suffix
+        && number.bytes().any(|byte| (b'1'..=b'9').contains(&byte))
+}
+
+/// Whether this sandbox is a peer-group member: the request said so AND the
+/// admitted workload Pod carries the driver's label. The label alone is not
+/// trusted (an admission step could add or strip it); a disagreement is a
+/// precondition failure, never a silent choice.
+fn peer_group_membership(
+    requested: bool,
+    workload_pod: &Pod,
+) -> Result<bool, KubernetesDriverError> {
+    let labelled = workload_pod_in_peer_group(workload_pod);
+    if labelled != requested {
+        return Err(KubernetesDriverError::Precondition(format!(
+            "peer-group request and admitted workload Pod disagree: pod.peer_plane requested={requested}, label {}={}",
+            crate::isolation::PEER_GROUP_LABEL,
+            if labelled { "present" } else { "absent" }
+        )));
+    }
+    Ok(requested)
+}
+
+/// Record on the Sandbox resource itself, outside its pod template, whether
+/// the request asked for the operator's peer plane. Written once, at create.
+fn record_peer_plane_request(annotations: &mut BTreeMap<String, String>, requested: bool) {
+    if requested {
+        annotations.insert(
+            ANNOTATION_SANDBOX_PEER_PLANE_REQUEST.to_string(),
+            "true".to_string(),
+        );
+    } else {
+        annotations.remove(ANNOTATION_SANDBOX_PEER_PLANE_REQUEST);
+    }
+}
+
+/// The peer-plane request of a stored Sandbox, for a generation that is
+/// reinstalled when the original request is not at hand: the record the driver
+/// wrote on the resource at create time (`record_peer_plane_request`).
+///
+/// The pod template's peer-group label is not that record. It is the thing a
+/// controller or an admission step that touches pod templates can add, and
+/// the replacement Pod then inherits it. The label must say what the record
+/// says; a label without the record, a record without the label, or a value
+/// the driver never writes is refused, never resolved one way or the other.
+/// A Sandbox created before this record existed carries the label alone and
+/// is refused as well: delete and create it again.
+fn peer_plane_request_of_stored_sandbox(
+    object: &DynamicObject,
+) -> Result<bool, KubernetesDriverError> {
+    let record = object
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_PEER_PLANE_REQUEST))
+        .map(String::as_str);
+    let label = object
+        .data
+        .pointer("/spec/podTemplate/metadata/labels")
+        .and_then(|labels| labels.get(crate::isolation::PEER_GROUP_LABEL))
+        .map(|value| value.as_str().unwrap_or_default());
+    match (record, label) {
+        (None, None) => Ok(false),
+        (Some("true"), Some(crate::isolation::PEER_GROUP_DEFAULT)) => Ok(true),
+        _ => Err(KubernetesDriverError::Precondition(format!(
+            "the stored Sandbox's peer-plane request record ({ANNOTATION_SANDBOX_PEER_PLANE_REQUEST}={}) and its pod template's label ({}={}) do not agree",
+            record.unwrap_or("absent"),
+            crate::isolation::PEER_GROUP_LABEL,
+            label.unwrap_or("absent"),
+        ))),
+    }
+}
+
+/// Namespaces that hold a Sandbox whose stored record asks for the peer plane.
+/// (The reconciliation pass uses `peer_group_members`; this is its key set, kept for the tests.)
+///
+/// The record alone decides: a member whose stored pod template lost its label
+/// (a controller edited it) still runs with the label its Pod was admitted
+/// with, and its namespace still needs the policy. Its next start is refused
+/// by `peer_plane_request_of_stored_sandbox`; that is a separate matter
+/// (review round 3, Codex F09).
+#[cfg(test)]
+fn peer_group_namespaces(
+    objects: &[DynamicObject],
+    default_namespace: &str,
+) -> std::collections::BTreeSet<String> {
+    peer_group_members(objects, default_namespace)
+        .into_keys()
+        .collect()
+}
+
+/// The recorded members per namespace: the UIDs of the Sandbox resources
+/// whose record asks for the peer plane, keyed by their namespace.
+fn peer_group_members(
+    objects: &[DynamicObject],
+    default_namespace: &str,
+) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut members: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for object in objects.iter().filter(|object| {
+        object
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(ANNOTATION_SANDBOX_PEER_PLANE_REQUEST))
+            .is_some_and(|record| record == "true")
+    }) {
+        let namespace = object
+            .metadata
+            .namespace
+            .clone()
+            .unwrap_or_else(|| default_namespace.to_string());
+        let uids = members.entry(namespace).or_default();
+        if let Some(uid) = object.metadata.uid.clone() {
+            uids.insert(uid);
+        }
+    }
+    members
+}
+
+/// Whether a Pod is the workload Pod of a recorded member: a controller owner
+/// reference to a Sandbox resource whose UID is one of `member_uids`. The
+/// label alone is not that (review round 3, Codex F01).
+fn pod_is_a_recorded_members_workload(
+    pod: &Pod,
+    member_uids: &std::collections::BTreeSet<String>,
+) -> bool {
+    pod.metadata
+        .owner_references
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|owner| {
+            owner.controller == Some(true)
+                && owner.kind == SANDBOX_KIND
+                && member_uids.contains(&owner.uid)
+        })
+}
+
+/// What a generation gets on the evidence of its admitted workload Pod.
+struct SandboxGenerationBootstrap {
+    provisioned: crate::isolation::KubernetesSandboxRuntimeBoundaryProvisioning,
+    sandbox_secret: Secret,
+    /// The sandbox is a member of the peer group: its Secret carries the
+    /// operator's peer-plane file, and the namespace needs the policy.
+    peer_group_member: bool,
+}
+
+/// Decide from the admitted workload Pod what this generation is granted, and
+/// build the two things that carry the grants: the boundary configuration
+/// (the GPU claim) and the sandbox's bootstrap Secret (the peer-plane file).
+///
+/// One function from the Pod to both objects, so that a unit test holds the
+/// whole path. `boundary_spec.gpu_requested` is set here, from the Pod,
+/// whatever the caller put there.
+#[allow(clippy::too_many_arguments)]
+fn sandbox_generation_bootstrap(
+    workload_pod: &Pod,
+    peer_plane_requested: bool,
+    operator_peer_plane: Option<&crate::config::KubernetesPeerPlaneConfig>,
+    mut boundary_spec: KubernetesSandboxRuntimeBoundarySpec,
+    namespace: &str,
+    names: &SandboxRuntimeNames,
+    sandbox_id: &str,
+    boundary_certificate: Vec<u8>,
+    boundary_private_key: Vec<u8>,
+    owner: OwnerReference,
+) -> Result<SandboxGenerationBootstrap, KubernetesDriverError> {
+    let peer_group_member = peer_group_membership(peer_plane_requested, workload_pod)?;
+    let peer_plane_file = if peer_group_member {
+        let peer_plane = operator_peer_plane.ok_or_else(|| {
+            KubernetesDriverError::Precondition(
+                "workload Pod is in the peer group, but this gateway defines no peer_plane"
+                    .to_string(),
+            )
+        })?;
+        Some(peer_plane.runtime_file())
+    } else {
+        None
+    };
+    boundary_spec.gpu_requested = workload_pod_requests_gpu(workload_pod);
+    let provisioned = boundary_spec
+        .provision()
+        .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
+    let sandbox_secret = sandbox_bootstrap_secret(
+        namespace,
+        names,
+        sandbox_id,
+        provisioned
+            .boundary_config
+            .encode()
+            .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
+        boundary_certificate,
+        boundary_private_key,
+        peer_plane_file,
+        owner,
+    );
+    Ok(SandboxGenerationBootstrap {
+        provisioned,
+        sandbox_secret,
+        peer_group_member,
+    })
+}
+
+/// A peer-group policy that is already stored is compared, never changed.
+fn compare_stored_peer_group_policy(
+    stored: &NetworkPolicy,
+    wanted: &NetworkPolicy,
+    namespace: &str,
+) -> Result<(), KubernetesDriverError> {
+    if crate::isolation::peer_group_policy_matches(stored, wanted) {
+        Ok(())
+    } else {
+        Err(KubernetesDriverError::Precondition(format!(
+            "NetworkPolicy {} in {namespace} differs from this gateway's peer_plane; after a change of the operator's ports, delete it and this gateway creates the new one at its next reconciliation",
+            crate::isolation::PEER_GROUP_POLICY_NAME
+        )))
+    }
+}
+
+/// Another writer created the policy first: read what is stored and compare.
+async fn read_and_compare_peer_group_policy(
+    policies: &Api<NetworkPolicy>,
+    wanted: &NetworkPolicy,
+    namespace: &str,
+) -> Result<(), KubernetesDriverError> {
+    let stored = peer_group_policy_call(
+        "reading",
+        namespace,
+        policies.get(crate::isolation::PEER_GROUP_POLICY_NAME),
+    )
+    .await?
+    .map_err(KubernetesDriverError::from_kube)?;
+    compare_stored_peer_group_policy(&stored, wanted, namespace)
+}
+
+/// The real create's reply was lost: read back what the API server holds under
+/// the name. Stored as wanted is success; nothing stored is the lost reply's
+/// error (the next pass creates it); stored and different is named as in
+/// force, with the command that removes it, since this gateway cannot tell
+/// its own object from another writer's without the reply.
+async fn peer_group_policy_after_a_lost_reply(
+    policies: &Api<NetworkPolicy>,
+    wanted: &NetworkPolicy,
+    namespace: &str,
+    why: &str,
+) -> Result<(), KubernetesDriverError> {
+    let name = crate::isolation::PEER_GROUP_POLICY_NAME;
+    match peer_group_policy_call("reading back", namespace, policies.get_opt(name))
+        .await?
+        .map_err(KubernetesDriverError::from_kube)?
+    {
+        None => Err(KubernetesDriverError::Message(format!(
+            "{why} while creating the peer-group NetworkPolicy in {namespace}, and nothing is stored under its name"
+        ))),
+        Some(stored) if crate::isolation::peer_group_policy_matches(&stored, wanted) => {
+            info!(
+                namespace,
+                why,
+                "the sandbox peer-group NetworkPolicy is stored as wanted (read back after a lost reply)"
+            );
+            Ok(())
+        }
+        Some(_) => Err(KubernetesDriverError::Precondition(format!(
+            "{why} while creating NetworkPolicy {name} in {namespace}, and the policy stored under that name differs from this gateway's peer_plane; whether this gateway stored it is unknown, so it is not removed; it is IN FORCE until it is deleted: kubectl -n {namespace} delete networkpolicy {name}"
+        ))),
+    }
+}
+
+/// One Kubernetes API call on the peer-group policy, under the driver's timeout.
+async fn peer_group_policy_call<T: Send>(
+    what: &str,
+    namespace: &str,
+    call: impl Future<Output = Result<T, KubeError>> + Send,
+) -> Result<Result<T, KubeError>, KubernetesDriverError> {
+    tokio::time::timeout(KUBE_API_TIMEOUT, call)
+        .await
+        .map_err(|_| {
+            KubernetesDriverError::Message(format!(
+                "timeout {what} the peer-group NetworkPolicy in {namespace}"
+            ))
+        })
+}
+
+/// The driver labelled this workload Pod as a member of the peer group.
+fn workload_pod_in_peer_group(pod: &Pod) -> bool {
+    pod.metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(crate::isolation::PEER_GROUP_LABEL))
+        .is_some_and(|group| group == crate::isolation::PEER_GROUP_DEFAULT)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct KubernetesPodDriverConfig {
@@ -740,6 +1138,12 @@ struct KubernetesPodDriverConfig {
     runtime_class_name: String,
     tolerations: Vec<serde_json::Value>,
     priority_class_name: String,
+    /// Size of a memory-backed `/dev/shm` for the agent container, as a
+    /// binary quantity (`64Mi`, `8Gi`). Empty = the container runtime's
+    /// default, 64 MiB, which multi-rank GPU jobs and data loaders exhaust.
+    shm_size: String,
+    /// Opt in to the peer plane the operator defined for this gateway.
+    peer_plane: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1273,6 +1677,13 @@ impl KubernetesComputeDriver {
                 "the gateway supervisor topology does not export supervisor OTLP traces or OCSF events or relay workload traces; shared sandbox instances keep console logs and gateway log push"
             );
         }
+        if let Some(warning) = config
+            .peer_plane
+            .as_ref()
+            .and_then(crate::config::KubernetesPeerPlaneConfig::ephemeral_range_warning)
+        {
+            warn!("{warning}");
+        }
         let driver = Self {
             client,
             watch_client,
@@ -1731,6 +2142,284 @@ impl KubernetesComputeDriver {
         }
     }
 
+    /// Make sure the namespace has the peer-group policy the operator's peer
+    /// plane describes. A policy that is there and differs is an error, never
+    /// overwritten.
+    ///
+    /// Nothing the API server would change is stored. The policy goes out as
+    /// a server-side dry run first, which runs admission and returns what
+    /// would be kept without keeping it; only an unchanged answer is followed
+    /// by the real create. Should the stored object differ all the same
+    /// (admission answered differently the second time), this gateway removes
+    /// exactly the object it just created, by UID and `resourceVersion`, and the
+    /// error says whether that worked. Removing needs the `delete` verb on
+    /// this one policy name, which `install.sh` grants; without it the error
+    /// names the policy as in force and the command that removes it.
+    async fn ensure_peer_group_network_policy(
+        &self,
+        namespace: &str,
+        peer_plane: &crate::config::KubernetesPeerPlaneConfig,
+        member_uids: &std::collections::BTreeSet<String>,
+    ) -> Result<(), KubernetesDriverError> {
+        let name = crate::isolation::PEER_GROUP_POLICY_NAME;
+        let wanted = crate::isolation::peer_group_network_policy(
+            namespace,
+            &peer_plane.listen_ports,
+            (peer_plane.port_range.start, peer_plane.port_range.end),
+        );
+        let policies: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), namespace);
+
+        // The policy admits by label, and a label proves nothing about who made the Pod. Before the
+        // policy is created, kept or repaired, every Pod in the namespace that carries the label must be
+        // the workload Pod of a recorded member (owned by that Sandbox resource, as the driver itself
+        // identifies its workload Pods). A stranger blocks the policy: it is not created, and one this
+        // gateway created is taken down (review round 3, Codex F01).
+        let strangers = self.peer_group_strangers(namespace, member_uids).await?;
+        if !strangers.is_empty() {
+            let taken_down = match self.remove_peer_group_network_policy(namespace).await {
+                Ok(true) => "this gateway's policy there was removed",
+                Ok(false) => "no policy of this gateway is there",
+                Err(error) => {
+                    warn!(namespace = %namespace, %error, "the sandbox peer-group NetworkPolicy could not be removed while a stranger Pod carries the member label");
+                    "this gateway's policy there could NOT be removed (see the log)"
+                }
+            };
+            return Err(KubernetesDriverError::Precondition(format!(
+                "Pod(s) {} in {namespace} carry the peer-group label {}={} but are not the workload Pod of a sandbox with a recorded peer-plane request; the peer group is closed there until they are gone ({taken_down})",
+                strangers.join(", "),
+                crate::isolation::PEER_GROUP_LABEL,
+                crate::isolation::PEER_GROUP_DEFAULT,
+            )));
+        }
+
+        if let Some(stored) = peer_group_policy_call("reading", namespace, policies.get_opt(name))
+            .await?
+            .map_err(KubernetesDriverError::from_kube)?
+        {
+            return compare_stored_peer_group_policy(&stored, &wanted, namespace);
+        }
+
+        let dry_run = PostParams {
+            dry_run: true,
+            ..PostParams::default()
+        };
+        match peer_group_policy_call(
+            "checking the admission of",
+            namespace,
+            policies.create(&dry_run, &wanted),
+        )
+        .await?
+        {
+            Ok(admitted) => {
+                if !crate::isolation::peer_group_policy_matches(&admitted, &wanted) {
+                    return Err(KubernetesDriverError::Precondition(format!(
+                        "admission in {namespace} would change NetworkPolicy {name}: the dry run came back with a spec that differs from this gateway's peer_plane; nothing was created"
+                    )));
+                }
+            }
+            Err(KubeError::Api(api)) if api.code == 409 => {
+                return read_and_compare_peer_group_policy(&policies, &wanted, namespace).await;
+            }
+            Err(error) => return Err(KubernetesDriverError::from_kube(error)),
+        }
+
+        let created = match peer_group_policy_call(
+            "creating",
+            namespace,
+            policies.create(&PostParams::default(), &wanted),
+        )
+        .await
+        {
+            Ok(Ok(created)) => created,
+            Ok(Err(KubeError::Api(api))) if api.code == 409 => {
+                return read_and_compare_peer_group_policy(&policies, &wanted, namespace).await;
+            }
+            // The reply is lost (the driver's timeout, or a 504 from the API server): whether the
+            // policy was stored is unknown, so it is read back rather than left for the next pass to
+            // mistake for another writer's object (review round 3, Codex F05).
+            Err(timeout) => {
+                return peer_group_policy_after_a_lost_reply(
+                    &policies,
+                    &wanted,
+                    namespace,
+                    &timeout.to_string(),
+                )
+                .await;
+            }
+            Ok(Err(KubeError::Api(api))) if api.code == 504 => {
+                return peer_group_policy_after_a_lost_reply(
+                    &policies,
+                    &wanted,
+                    namespace,
+                    &format!("the API server answered 504 ({})", api.message),
+                )
+                .await;
+            }
+            Ok(Err(error)) => return Err(KubernetesDriverError::from_kube(error)),
+        };
+        if crate::isolation::peer_group_policy_matches(&created, &wanted) {
+            info!(namespace, "created the sandbox peer-group NetworkPolicy");
+            return Ok(());
+        }
+
+        // Stored, and not what was sent. Take back exactly that object.
+        let in_force = format!(
+            "it is IN FORCE until it is deleted: kubectl -n {namespace} delete networkpolicy {name}"
+        );
+        let (Some(uid), Some(resource_version)) = (
+            created.metadata.uid.clone(),
+            created.metadata.resource_version.clone(),
+        ) else {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "NetworkPolicy {name} in {namespace} was stored with a spec that differs from this gateway's peer_plane and has no UID or resourceVersion to remove it by; {in_force}"
+            )));
+        };
+        let exactly_this = DeleteParams {
+            preconditions: Some(Preconditions {
+                resource_version: Some(resource_version),
+                uid: Some(uid),
+            }),
+            ..DeleteParams::default()
+        };
+        let removal = match peer_group_policy_call(
+            "removing",
+            namespace,
+            policies.delete(name, &exactly_this),
+        )
+        .await
+        {
+            // kube answers with a Status when the object is gone, and with the object itself when the
+            // API server only accepted the deletion (a finalizer holds it): then it is still stored and
+            // still in force (review round 3, Codex F04).
+            Ok(Ok(outcome)) => match outcome.left() {
+                None => "this gateway removed it again".to_string(),
+                Some(pending) => format!(
+                    "the API server accepted its deletion but has not removed it yet (deletionTimestamp {}, finalizers {:?}); {in_force}",
+                    if pending.metadata.deletion_timestamp.is_some() {
+                        "set"
+                    } else {
+                        "absent"
+                    },
+                    pending.metadata.finalizers.unwrap_or_default()
+                ),
+            },
+            Ok(Err(error)) => format!("removing it failed ({error}); {in_force}"),
+            Err(error) => format!("{error}; {in_force}"),
+        };
+        Err(KubernetesDriverError::Precondition(format!(
+            "NetworkPolicy {name} in {namespace} was stored with a spec that differs from this gateway's peer_plane (admission changed it); {removal}"
+        )))
+    }
+
+    /// Pods of `namespace` that carry the peer-group label without being the
+    /// workload Pod of a recorded member (a controller owner reference to one
+    /// of `member_uids`, the way `wait_for_workload_pod` identifies them).
+    /// Returns their names.
+    async fn peer_group_strangers(
+        &self,
+        namespace: &str,
+        member_uids: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<String>, KubernetesDriverError> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let selector = format!(
+            "{}={}",
+            crate::isolation::PEER_GROUP_LABEL,
+            crate::isolation::PEER_GROUP_DEFAULT
+        );
+        let labelled = peer_group_policy_call(
+            "listing the Pods with the member label for",
+            namespace,
+            pods.list(&ListParams::default().labels(&selector)),
+        )
+        .await?
+        .map_err(KubernetesDriverError::from_kube)?;
+        Ok(labelled
+            .items
+            .into_iter()
+            .filter(|pod| !pod_is_a_recorded_members_workload(pod, member_uids))
+            .map(|pod| pod.metadata.name.unwrap_or_else(|| "<unnamed>".to_string()))
+            .collect())
+    }
+
+    /// Remove the peer-group policy of a namespace, if it is one this gateway
+    /// created (its labels say so), by UID and `resourceVersion`. `Ok(true)`
+    /// when something was removed, `Ok(false)` when nothing was there.
+    async fn remove_peer_group_network_policy(
+        &self,
+        namespace: &str,
+    ) -> Result<bool, KubernetesDriverError> {
+        let name = crate::isolation::PEER_GROUP_POLICY_NAME;
+        let policies: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), namespace);
+        let Some(stored) = peer_group_policy_call("reading", namespace, policies.get_opt(name))
+            .await?
+            .map_err(KubernetesDriverError::from_kube)?
+        else {
+            return Ok(false);
+        };
+        let ours = stored.metadata.labels.as_ref().is_some_and(|labels| {
+            labels.get("openshell.ai/component").map(String::as_str)
+                == Some(crate::isolation::PEER_GROUP_POLICY_COMPONENT)
+        });
+        let by_hand = format!("kubectl -n {namespace} delete networkpolicy {name}");
+        if !ours {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "NetworkPolicy {name} in {namespace} does not carry this gateway's labels and is not removed by it: {by_hand}"
+            )));
+        }
+        let (Some(uid), Some(resource_version)) = (
+            stored.metadata.uid.clone(),
+            stored.metadata.resource_version.clone(),
+        ) else {
+            return Err(KubernetesDriverError::Precondition(format!(
+                "NetworkPolicy {name} in {namespace} has no UID or resourceVersion to remove it by: {by_hand}"
+            )));
+        };
+        let exactly_this = DeleteParams {
+            preconditions: Some(Preconditions {
+                resource_version: Some(resource_version),
+                uid: Some(uid),
+            }),
+            ..DeleteParams::default()
+        };
+        peer_group_policy_call("removing", namespace, policies.delete(name, &exactly_this))
+            .await?
+            .map_err(KubernetesDriverError::from_kube)?;
+        warn!(
+            namespace,
+            "removed the sandbox peer-group NetworkPolicy: the members there can no longer reach each other"
+        );
+        Ok(true)
+    }
+
+    /// Keep the peer-group policy in place wherever a member lives. A policy
+    /// that was deleted (the step after a change of the operator's ports) is
+    /// back at the next reconciliation, not only when another member is
+    /// created. A policy that differs is left as it is and reported.
+    async fn reconcile_peer_group_network_policies(&self, objects: &[DynamicObject]) {
+        let members = peer_group_members(objects, &self.config.namespace);
+        let namespaces = members.keys().cloned().collect::<Vec<_>>();
+        let Some(peer_plane) = self.config.peer_plane.as_ref() else {
+            // The operator removed the table: no sandbox may use the plane, the members that are
+            // running included. Their staged files stay where they are, so the fence is taken down
+            // instead: the policy this gateway created goes wherever a recorded member lives
+            // (review round 3, Codex F08).
+            for namespace in namespaces {
+                if let Err(error) = self.remove_peer_group_network_policy(&namespace).await {
+                    warn!(namespace = %namespace, %error, "this gateway has no peer_plane, and the sandbox peer-group NetworkPolicy of a namespace with a recorded member is still there; reconciliation will retry");
+                }
+            }
+            return;
+        };
+        for (namespace, member_uids) in &members {
+            if let Err(error) = self
+                .ensure_peer_group_network_policy(namespace, peer_plane, member_uids)
+                .await
+            {
+                warn!(namespace = %namespace, %error, "the sandbox peer-group NetworkPolicy is not as this gateway wants it; reconciliation will retry");
+            }
+        }
+    }
+
     async fn ensure_service_account(&self, namespace: &str) -> Result<(), KubernetesDriverError> {
         let sa_api: Api<ServiceAccount> = Api::namespaced(self.client.clone(), namespace);
         let sa = ServiceAccount {
@@ -2104,8 +2793,13 @@ impl KubernetesComputeDriver {
             .resource_admission
             .validate()
             .map_err(tonic::Status::failed_precondition)?;
-        let _ = Self::validate_driver_config_for_sandbox(sandbox)
+        let driver_config = Self::validate_driver_config_for_sandbox(sandbox)
             .map_err(tonic::Status::invalid_argument)?;
+        validate_peer_plane_request(
+            driver_config.pod.peer_plane,
+            self.config.peer_plane.as_ref(),
+        )
+        .map_err(tonic::Status::invalid_argument)?;
         self.validate_pod_metadata_for_sandbox(sandbox)
             .map_err(tonic::Status::invalid_argument)?;
         match self.config.workspace_mode {
@@ -2122,7 +2816,7 @@ impl KubernetesComputeDriver {
             .as_ref()
             .and_then(|spec| driver_gpu_requirements(spec.resource_requirements.as_ref()));
         validate_gpu_request(gpu_requirements)?;
-        if gpu_requirements.is_some()
+        if gpu_capacity_precheck_applies(&self.config, gpu_requirements.is_some())
             && !self.has_gpu_capacity().await.map_err(|err| {
                 tonic::Status::internal(format!("check GPU node capacity failed: {err}"))
             })?
@@ -2571,6 +3265,13 @@ impl KubernetesComputeDriver {
         .map_err(admission_error)?;
         self.validate_pod_metadata_for_sandbox(sandbox)
             .map_err(KubernetesDriverError::InvalidArgument)?;
+        let requested_driver_config = Self::validate_driver_config_for_sandbox(sandbox)
+            .map_err(KubernetesDriverError::InvalidArgument)?;
+        validate_peer_plane_request(
+            requested_driver_config.pod.peer_plane,
+            self.config.peer_plane.as_ref(),
+        )
+        .map_err(KubernetesDriverError::InvalidArgument)?;
         let gpu_requirements = sandbox
             .spec
             .as_ref()
@@ -2716,6 +3417,7 @@ impl KubernetesComputeDriver {
             ANNOTATION_SANDBOX_RUNTIME_LOG_LEVEL.to_string(),
             log_level.clone(),
         );
+        record_peer_plane_request(&mut annotations, requested_driver_config.pod.peer_plane);
         let control_connection = KubernetesControlConnection::RuntimeInitiated;
         annotations.insert(
             ANNOTATION_SANDBOX_RUNTIME_CONTROL_CONNECTION.to_string(),
@@ -3410,6 +4112,10 @@ impl KubernetesComputeDriver {
             child_env.extend(spec.environment.clone());
         }
         child_env.retain(|name, _| !name.starts_with("OPENSHELL_"));
+        let peer_plane_requested = Self::validate_driver_config_for_sandbox(sandbox)
+            .map_err(KubernetesDriverError::InvalidArgument)?
+            .pod
+            .peer_plane;
         self.install_sandbox_runtime_generation(
             namespace,
             cr_name,
@@ -3423,6 +4129,7 @@ impl KubernetesComputeDriver {
             child_env,
             &launch_authentication,
             staged,
+            peer_plane_requested,
         )
         .await?;
         // Return while the CR remains explicitly bootstrapping. The gateway
@@ -3781,6 +4488,7 @@ impl KubernetesComputeDriver {
         child_env: std::collections::HashMap<String, String>,
         launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
         staged: StagedBootstrapMaterial,
+        peer_plane_requested: bool,
     ) -> Result<(), KubernetesDriverError> {
         let namespace_uid = Api::<Namespace>::all(self.client.clone())
             .get(namespace)
@@ -3849,6 +4557,10 @@ impl KubernetesComputeDriver {
         let workload_pod_name = workload_pod.metadata.name.clone().ok_or_else(|| {
             KubernetesDriverError::Message("workload Pod has no name".to_string())
         })?;
+        // Refuse a request and an admitted Pod that disagree before anything
+        // is written for this generation; `sandbox_generation_bootstrap`
+        // below decides again from the same Pod.
+        peer_group_membership(peer_plane_requested, &workload_pod)?;
         let mut annotations = serde_json::json!({
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: workload_pod_uid.clone(),
             ANNOTATION_SANDBOX_RUNTIME_NETWORK_POLICY_UID: fence_uid.clone(),
@@ -3914,7 +4626,7 @@ impl KubernetesComputeDriver {
                 },
             ),
         };
-        let provisioned = KubernetesSandboxRuntimeBoundarySpec {
+        let boundary_spec = KubernetesSandboxRuntimeBoundarySpec {
             boundary_id: sandbox_id.to_string(),
             generation: launch_authentication
                 .supervisor
@@ -3944,23 +4656,52 @@ impl KubernetesComputeDriver {
             host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
             workload_identity,
             child_env,
-        }
-        .provision()
-        .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
+            // Set from the admitted workload Pod by `sandbox_generation_bootstrap`.
+            gpu_requested: false,
+        };
         let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
         let instance_owner = workload_owner.clone();
-        let sandbox_secret = sandbox_bootstrap_secret(
+        let SandboxGenerationBootstrap {
+            provisioned,
+            sandbox_secret,
+            peer_group_member,
+        } = sandbox_generation_bootstrap(
+            &workload_pod,
+            peer_plane_requested,
+            self.config.peer_plane.as_ref(),
+            boundary_spec,
             namespace,
             names,
             sandbox_id,
-            provisioned
-                .boundary_config
-                .encode()
-                .map_err(|error| KubernetesDriverError::Message(error.to_string()))?,
             tls.certificate_chain_pem.into_bytes(),
             tls.private_key_pem.into_bytes(),
             workload_owner.clone(),
-        );
+        )?;
+        if peer_group_member && let Some(peer_plane) = self.config.peer_plane.as_ref() {
+            // The recorded members of this namespace, this sandbox among them (its record was
+            // written at create), so that the stranger check knows whose Pods may carry the label.
+            let listed = tokio::time::timeout(
+                KUBE_API_TIMEOUT,
+                sandbox_api
+                    .api
+                    .list(&ListParams::default().labels(&self.openshell_sandbox_selector())),
+            )
+            .await
+            .map_err(|_| {
+                KubernetesDriverError::Message(format!(
+                    "timeout listing the Sandbox resources of {namespace} for the peer group"
+                ))
+            })?
+            .map_err(KubernetesDriverError::from_kube)?;
+            let mut member_uids = peer_group_members(&listed.items, namespace)
+                .remove(namespace)
+                .unwrap_or_default();
+            member_uids.insert(cr_uid.to_string());
+            // The fence for the members comes before the file that lets this
+            // one's runtime open peer sockets.
+            self.ensure_peer_group_network_policy(namespace, peer_plane, &member_uids)
+                .await?;
+        }
         let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
         secrets
             .create(&PostParams::default(), &sandbox_secret)
@@ -4545,6 +5286,7 @@ impl KubernetesComputeDriver {
             .await?;
 
             let child_env = child_environment_from_sandbox_object(&object);
+            let peer_plane_requested = peer_plane_request_of_stored_sandbox(&object)?;
             self.install_sandbox_runtime_generation(
                 &namespace,
                 cr_name,
@@ -4558,6 +5300,7 @@ impl KubernetesComputeDriver {
                 child_env,
                 &launch_authentication,
                 staged,
+                peer_plane_requested,
             )
             .await
         }
@@ -5003,6 +5746,8 @@ impl KubernetesComputeDriver {
         if let Some(baseline) = shared_recovery {
             self.recover_shared_instances(baseline, &list.items).await;
         }
+        self.reconcile_peer_group_network_policies(&list.items)
+            .await;
 
         for object in list.items {
             let Ok(sandbox_id) = sandbox_id_from_object(&object) else {
@@ -7386,6 +8131,8 @@ const SANDBOX_RUNTIME_MOUNT_PATH: &str = "/.openshell/runtime";
 const SANDBOX_STATE_MOUNT_PATH: &str = "/.openshell/state";
 const SANDBOX_POD_IDENTITY_MOUNT_PATH: &str = "/.openshell/pod-identity";
 const SANDBOX_POD_UID_PATH: &str = "/.openshell/pod-identity/uid";
+const SANDBOX_SHM_VOLUME_NAME: &str = "openshell-shm";
+const SANDBOX_SHM_MOUNT_PATH: &str = "/dev/shm";
 const SANDBOX_PROXY_CA_VOLUME_NAME: &str = "openshell-run";
 const SANDBOX_PROXY_CA_MOUNT_PATH: &str = "/run";
 const SANDBOX_BOOTSTRAP_SCHEDULING_GATE: &str = "openshell.ai/bootstrap";
@@ -7522,6 +8269,7 @@ fn apply_supervisor_sandbox_runtime_boundary(
                     | SANDBOX_BOOTSTRAP_VOLUME_NAME
                     | SANDBOX_POD_IDENTITY_VOLUME_NAME
                     | SANDBOX_PROXY_CA_VOLUME_NAME
+                    | SANDBOX_SHM_VOLUME_NAME
             )
         )
     });
@@ -7637,6 +8385,79 @@ fn apply_supervisor_sandbox_runtime_boundary(
         remove_env(env, key);
     }
     apply_resolved_identity_env(env, params.sandbox_uid, params.sandbox_gid);
+}
+
+/// Give the agent container a memory-backed `/dev/shm` of the requested size.
+fn apply_shared_memory_volume(pod_template: &mut serde_json::Value, shm_size: &str) {
+    if shm_size.is_empty() {
+        return;
+    }
+    let Some(spec) = pod_template
+        .get_mut("spec")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    if let Some(volumes) = spec
+        .entry("volumes")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+    {
+        volumes.push(serde_json::json!({
+            "name": SANDBOX_SHM_VOLUME_NAME,
+            "emptyDir": {"medium": "Memory", "sizeLimit": shm_size}
+        }));
+    }
+    let agent = spec
+        .get_mut("containers")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|containers| {
+            let index = containers
+                .iter()
+                .position(|container| container["name"] == "agent")
+                .unwrap_or(0);
+            containers.get_mut(index)
+        })
+        .and_then(serde_json::Value::as_object_mut);
+    if let Some(agent) = agent
+        && let Some(mounts) = agent
+            .entry("volumeMounts")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+    {
+        // The requested size wins over a mount the template already had there:
+        // two mounts at one path are an invalid Pod.
+        mounts.retain(|mount| mount["mountPath"] != SANDBOX_SHM_MOUNT_PATH);
+        mounts.push(serde_json::json!({
+            "name": SANDBOX_SHM_VOLUME_NAME,
+            "mountPath": SANDBOX_SHM_MOUNT_PATH
+        }));
+    }
+}
+
+/// Mark the workload pod as a member of the peer group, or make sure it is not.
+fn apply_peer_group_label(pod_template: &mut serde_json::Value, member: bool) {
+    let Some(metadata) = pod_template
+        .get_mut("metadata")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let Some(labels) = metadata
+        .entry("labels")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+    else {
+        return;
+    };
+    if member {
+        labels.insert(
+            crate::isolation::PEER_GROUP_LABEL.to_string(),
+            serde_json::json!(crate::isolation::PEER_GROUP_DEFAULT),
+        );
+    } else {
+        labels.remove(crate::isolation::PEER_GROUP_LABEL);
+    }
 }
 
 /// Apply workspace persistence transforms to an already-built pod template.
@@ -8161,6 +8982,8 @@ fn sandbox_template_to_k8s_with_validated_config(
     let mut result = serde_json::Value::Object(template_value);
 
     apply_supervisor_sandbox_runtime_boundary(&mut result, params);
+    apply_shared_memory_volume(&mut result, &driver_config.pod.shm_size);
+    apply_peer_group_label(&mut result, driver_config.pod.peer_plane);
 
     // Inject workspace persistence (init container + PVC volume mount) so
     // that /sandbox data survives pod rescheduling. Skipped when the user
@@ -11829,6 +12652,46 @@ mod tests {
         }
     }
 
+    // Review round 3 (MR !3, Claude F2, Codex F14): the switch is consulted by the validation RPC
+    // itself. Off, a GPU sandbox is accepted without a look at the nodes; on, the nodes are listed and a
+    // pool without a GPU refuses the sandbox.
+    #[tokio::test]
+    async fn the_validation_rpc_consults_the_gpu_capacity_precheck_switch() {
+        let sandbox = Sandbox {
+            name: "g1".to_string(),
+            workspace: "default".to_string(),
+            spec: Some(SandboxSpec {
+                resource_requirements: Some(ResourceRequirements {
+                    gpu: Some(GpuResourceRequirements { count: Some(1) }),
+                }),
+                ..SandboxSpec::default()
+            }),
+            ..Sandbox::default()
+        };
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig {
+                gpu_capacity_precheck: false,
+                ..KubernetesComputeConfig::default()
+            },
+            Vec::new(),
+        );
+        driver.validate_sandbox_create(&sandbox).await.unwrap();
+        assert!(
+            requests_seen(&log).is_empty(),
+            "off: the nodes are not looked at"
+        );
+
+        let no_gpu_nodes = kube_test_response(
+            http::StatusCode::OK,
+            serde_json::json!({"apiVersion": "v1", "kind": "NodeList", "metadata": {}, "items": []}),
+        );
+        let (driver, log) =
+            driver_with_scripted_api(KubernetesComputeConfig::default(), vec![no_gpu_nodes]);
+        let status = driver.validate_sandbox_create(&sandbox).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+        assert_eq!(requests_seen(&log), ["GET /api/v1/nodes ".to_string()]);
+    }
+
     #[test]
     fn validate_rejects_zero_gpu_count() {
         let sandbox = Sandbox {
@@ -12130,6 +12993,1386 @@ mod tests {
         assert_eq!(
             pod_identity["downwardAPI"]["items"],
             serde_json::json!([{"path": "uid", "fieldRef": {"fieldPath": "metadata.uid"}}])
+        );
+    }
+
+    // MARS-6856: a sized /dev/shm and the peer group, both asked for per sandbox in driver_config.
+    fn pod_driver_config_template(pod: serde_json::Value) -> SandboxTemplate {
+        SandboxTemplate {
+            driver_config: Some(json_struct(serde_json::json!({ "pod": pod }))),
+            ..SandboxTemplate::default()
+        }
+    }
+
+    fn render_default_pod(template: &SandboxTemplate) -> serde_json::Value {
+        let params = SandboxPodParams::default();
+        sandbox_template_to_k8s(
+            template,
+            false,
+            &std::collections::HashMap::new(),
+            true,
+            &params,
+        )
+    }
+
+    #[test]
+    fn shm_size_mounts_a_sized_memory_volume_at_dev_shm() {
+        let template = pod_driver_config_template(serde_json::json!({"shm_size": "8Gi"}));
+        let pod_template = render_default_pod(&template);
+
+        let volume = pod_template["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|volume| volume["name"] == "openshell-shm")
+            .expect("a shared-memory volume");
+        assert_eq!(
+            volume["emptyDir"],
+            serde_json::json!({"medium": "Memory", "sizeLimit": "8Gi"})
+        );
+        let mount = pod_template["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["name"] == "openshell-shm")
+            .expect("the agent mounts the shared-memory volume");
+        assert_eq!(mount["mountPath"], "/dev/shm");
+    }
+
+    #[test]
+    fn without_shm_size_the_pod_has_no_shared_memory_volume() {
+        let pod_template = render_default_pod(&SandboxTemplate::default());
+
+        assert!(
+            pod_template["spec"]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|volume| volume["name"] != "openshell-shm")
+        );
+        assert!(
+            pod_template["spec"]["containers"][0]["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|mount| mount["mountPath"] != "/dev/shm")
+        );
+    }
+
+    #[test]
+    fn shm_size_must_be_a_binary_quantity() {
+        for bad in ["8", "8G", "-1Gi", "0Gi", "8Gi;x", "lots", "08Gi"] {
+            let template = pod_driver_config_template(serde_json::json!({"shm_size": bad}));
+            let error = KubernetesSandboxDriverConfig::from_template(&template).unwrap_err();
+            assert!(error.contains("shm_size"), "{bad}: {error}");
+        }
+        for good in ["64Mi", "8Gi", "512Ki"] {
+            let template = pod_driver_config_template(serde_json::json!({"shm_size": good}));
+            KubernetesSandboxDriverConfig::from_template(&template)
+                .unwrap_or_else(|error| panic!("{good}: {error}"));
+        }
+    }
+
+    fn admitted_workload_pod(labels: serde_json::Value, resources: serde_json::Value) -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "workload", "labels": labels},
+            "spec": {"containers": [{"name": "agent", "image": "image", "resources": resources}]}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_workload_pod_with_a_gpu_limit_counts_as_a_gpu_request() {
+        let pod = |resources| admitted_workload_pod(serde_json::json!({}), resources);
+
+        assert!(workload_pod_requests_gpu(&pod(
+            serde_json::json!({"limits": {"nvidia.com/gpu": "1"}})
+        )));
+        assert!(workload_pod_requests_gpu(&pod(
+            serde_json::json!({"limits": {"nvidia.com/gpu": "4"}})
+        )));
+        assert!(!workload_pod_requests_gpu(&pod(
+            serde_json::json!({"limits": {"nvidia.com/gpu": "0"}})
+        )));
+        assert!(!workload_pod_requests_gpu(&pod(
+            serde_json::json!({"limits": {"cpu": "2"}})
+        )));
+        assert!(!workload_pod_requests_gpu(&pod(serde_json::json!({}))));
+    }
+
+    // Review round 1 (MR !3, Codex F10): a GPU on a sidecar is not the agent's GPU.
+    #[test]
+    fn a_gpu_on_a_sidecar_only_is_not_a_gpu_request_of_the_agent() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "workload"},
+            "spec": {"containers": [
+                {"name": "agent", "image": "image"},
+                {"name": "sidecar", "image": "image", "resources": {"limits": {"nvidia.com/gpu": "1"}}}
+            ]}
+        }))
+        .unwrap();
+        assert!(!workload_pod_requests_gpu(&pod));
+
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "workload"},
+            "spec": {"containers": [
+                {"name": "sidecar", "image": "image"},
+                {"name": "agent", "image": "image", "resources": {"limits": {"nvidia.com/gpu": "1"}}}
+            ]}
+        }))
+        .unwrap();
+        assert!(workload_pod_requests_gpu(&pod));
+    }
+
+    // Review round 1 (MR !3, Codex F3): the admitted pod's label counts only when it says what the request said.
+    #[test]
+    fn peer_group_membership_requires_the_admitted_label_to_match_the_request() {
+        let member = admitted_workload_pod(
+            serde_json::json!({"openshell.ai/peer-group": "default"}),
+            serde_json::json!({}),
+        );
+        let outsider = admitted_workload_pod(serde_json::json!({}), serde_json::json!({}));
+
+        assert!(peer_group_membership(true, &member).unwrap());
+        assert!(!peer_group_membership(false, &outsider).unwrap());
+        for (requested, pod) in [(false, &member), (true, &outsider)] {
+            match peer_group_membership(requested, pod) {
+                Err(KubernetesDriverError::Precondition(error)) => {
+                    assert!(error.contains("peer"), "{error}");
+                }
+                other => panic!("requested={requested}: {other:?}"),
+            }
+        }
+    }
+
+    // Review round 2 (MR !3, Codex F05): on a restart the opt-in of a stored Sandbox is the record the
+    // driver wrote on the resource at create time. The pod template's label is not: a controller can add it.
+    fn stored_sandbox(record: Option<&str>, label: Option<&str>) -> DynamicObject {
+        let mut object = sandbox_object_for_test("uid", "sandbox");
+        if let Some(record) = record {
+            object.metadata.annotations = Some(BTreeMap::from([(
+                "openshell.ai/sandbox-peer-plane-request".to_string(),
+                record.to_string(),
+            )]));
+        }
+        if let Some(label) = label {
+            object.data = serde_json::json!({"spec": {"podTemplate": {"metadata": {"labels": {
+                "openshell.ai/peer-group": label
+            }}}}});
+        }
+        object
+    }
+
+    #[test]
+    fn a_stored_sandbox_asked_for_the_peer_plane_only_if_its_own_record_says_so() {
+        assert!(!peer_plane_request_of_stored_sandbox(&stored_sandbox(None, None)).unwrap());
+        assert!(
+            peer_plane_request_of_stored_sandbox(&stored_sandbox(Some("true"), Some("default")))
+                .unwrap()
+        );
+        // First row: the label was added to the stored pod template of a sandbox that never asked.
+        for (record, label) in [
+            (None, Some("default")),
+            (None, Some("other")),
+            (Some("true"), None),
+            (Some("true"), Some("other")),
+            (Some("yes"), Some("default")),
+            (Some("false"), None),
+        ] {
+            match peer_plane_request_of_stored_sandbox(&stored_sandbox(record, label)) {
+                Err(KubernetesDriverError::Precondition(error)) => {
+                    assert!(error.contains("do not agree"), "{error}");
+                }
+                other => panic!("record={record:?} label={label:?}: {other:?}"),
+            }
+        }
+    }
+
+    // Review round 2 (MR !3, Codex F05): what create writes is what a restart reads.
+    #[test]
+    fn the_peer_plane_request_is_recorded_on_the_sandbox_resource_at_create() {
+        let mut annotations = BTreeMap::new();
+        record_peer_plane_request(&mut annotations, true);
+        assert_eq!(
+            annotations
+                .get("openshell.ai/sandbox-peer-plane-request")
+                .map(String::as_str),
+            Some("true")
+        );
+        let mut object = stored_sandbox(None, Some("default"));
+        object.metadata.annotations = Some(annotations.clone());
+        assert!(peer_plane_request_of_stored_sandbox(&object).unwrap());
+
+        record_peer_plane_request(&mut annotations, false);
+        assert!(annotations.is_empty());
+    }
+
+    // A sandbox that asks for the peer plane, as the CLI's --driver-config-json '{"kubernetes": {"pod":
+    // {"peer_plane": true}}}' reaches the driver (the "kubernetes" wrapper stripped).
+    fn peer_plane_sandbox() -> Sandbox {
+        Sandbox {
+            name: "pa".to_string(),
+            workspace: "default".to_string(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    driver_config: Some(json_struct(
+                        serde_json::json!({"pod": {"peer_plane": true}}),
+                    )),
+                    ..SandboxTemplate::default()
+                }),
+                ..SandboxSpec::default()
+            }),
+            ..Sandbox::default()
+        }
+    }
+
+    // Review round 3 (MR !3, Claude F3): through the create RPC itself, not a helper. A request on a gateway
+    // without the table is refused at create time, before any API call (mutation B, the request forced to
+    // false, moves the refusal to generation time). With the table, the Sandbox resource the driver creates
+    // carries the record annotation and the pod template label (mutation A deletes the record call).
+    #[tokio::test]
+    async fn the_create_rpc_records_the_peer_plane_request_and_refuses_one_without_a_table() {
+        let (driver, log) = driver_with_lenient_api(
+            KubernetesComputeConfig {
+                allow_driver_config: true,
+                ..KubernetesComputeConfig::default()
+            },
+            Vec::new(),
+        );
+        let error = Box::pin(driver.create_sandbox_inner(&peer_plane_sandbox()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, KubernetesDriverError::InvalidArgument(text) if text.contains("defines no peer_plane")),
+            "{error}"
+        );
+        assert!(
+            requests_seen(&log).is_empty(),
+            "refused before any API call: {:?}",
+            requests_seen(&log)
+        );
+
+        let (driver, log) = driver_with_lenient_api(
+            KubernetesComputeConfig {
+                allow_driver_config: true,
+                peer_plane: Some(operator_plane_for_test()),
+                ..KubernetesComputeConfig::default()
+            },
+            Vec::new(),
+        );
+        driver
+            .sandbox_api_version
+            .set(SANDBOX_VERSION_V1BETA1)
+            .expect("set test Sandbox API version");
+        // The companions of the create fail on purpose once the resource exists; the create's own request is
+        // what this test reads.
+        let outcome = Box::pin(driver.create_sandbox_inner(&peer_plane_sandbox())).await;
+        let log = log.lock().unwrap();
+        let created = log
+            .iter()
+            .find(|(method, path, _, _)| {
+                *method == http::Method::POST && path.ends_with("/sandboxes")
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "the Sandbox resource was not created; outcome {outcome:?}; requests {:?}",
+                    log.iter()
+                        .map(|(m, p, _, _)| format!("{m} {p}"))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            created.3["metadata"]["annotations"]["openshell.ai/sandbox-peer-plane-request"],
+            serde_json::json!("true"),
+            "the record is written at create: {}",
+            created.3["metadata"]
+        );
+        assert_eq!(
+            created.3["spec"]["podTemplate"]["metadata"]["labels"]["openshell.ai/peer-group"],
+            serde_json::json!("default")
+        );
+    }
+
+    // Review round 3 (MR !3, Codex F01, Critical): a Pod that carries the member label without being the
+    // workload Pod of a recorded member is a stranger. At create: the policy is not created and the request
+    // is refused with the Pod's name. Later: the reconciliation pass takes the policy down. A member's own
+    // Pod (controller-owned by its Sandbox resource) is no stranger; a Pod owned by a Sandbox that is not
+    // a recorded member is.
+    #[tokio::test]
+    async fn a_stranger_pod_with_the_member_label_closes_the_peer_group() {
+        let (plane, stored, _) = peer_group_policy_fixtures();
+        let members = BTreeSet::from(["uid".to_string()]);
+
+        // At create, nothing stored yet: refused, no POST at all.
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                pods_with_the_label(vec![
+                    labelled_pod("intruder", None),
+                    labelled_pod("member", Some("uid")),
+                ]),
+                no_peer_group_policy(),
+            ],
+        );
+        let error = driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &members)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, KubernetesDriverError::Precondition(text)
+                if text.contains("intruder") && !text.contains("member,") && text.contains("no policy of this gateway is there")),
+            "{error}"
+        );
+        assert_eq!(
+            after_the_pod_listing(&log),
+            [format!("GET {PEER_GROUP_POLICY_PATH} ")]
+        );
+
+        // Later, at the reconciliation pass, the policy is there: taken down by UID and resourceVersion.
+        let mut member = stored_sandbox(Some("true"), Some("default"));
+        member.metadata.namespace = Some("sandboxes".to_string());
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig {
+                peer_plane: Some(plane.clone()),
+                ..KubernetesComputeConfig::default()
+            },
+            vec![
+                pods_with_the_label(vec![labelled_pod("owned-elsewhere", Some("uid-other"))]),
+                policy_response(http::StatusCode::OK, &stored),
+                deletion_done(),
+            ],
+        );
+        driver
+            .reconcile_peer_group_network_policies(&[member])
+            .await;
+        assert_eq!(
+            after_the_pod_listing(&log),
+            [
+                format!("GET {PEER_GROUP_POLICY_PATH} "),
+                format!("DELETE {PEER_GROUP_POLICY_PATH} "),
+            ]
+        );
+        assert_eq!(
+            log.lock().unwrap()[2].3["preconditions"],
+            serde_json::json!({"resourceVersion": "41", "uid": "uid-7"})
+        );
+
+        // A member's own Pod: no stranger, the policy is kept as before.
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                pods_with_the_label(vec![labelled_pod("member", Some("uid"))]),
+                policy_response(http::StatusCode::OK, &stored),
+            ],
+        );
+        driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &members)
+            .await
+            .unwrap();
+        assert_eq!(
+            after_the_pod_listing(&log),
+            [format!("GET {PEER_GROUP_POLICY_PATH} ")]
+        );
+    }
+
+    // Review round 2 (MR !3, Claude F5): the policy is wanted wherever a recorded member lives.
+    #[test]
+    fn the_peer_group_policy_is_wanted_where_a_recorded_member_lives() {
+        let placed = |record, label, namespace: Option<&str>| {
+            let mut object = stored_sandbox(record, label);
+            object.metadata.namespace = namespace.map(ToString::to_string);
+            object
+        };
+        let objects = [
+            placed(Some("true"), Some("default"), Some("team-a")),
+            placed(Some("true"), Some("default"), None),
+            placed(None, None, Some("team-b")),
+            placed(None, Some("default"), Some("team-c")),
+            // Review round 3 (MR !3, Codex F09): the record says member, the stored template lost its
+            // label (a controller edited it); the running Pod keeps the label it was admitted with, and
+            // the namespace still needs the policy.
+            placed(Some("true"), None, Some("team-d")),
+        ];
+        assert_eq!(
+            peer_group_namespaces(&objects, "gateway-namespace"),
+            BTreeSet::from([
+                "gateway-namespace".to_string(),
+                "team-a".to_string(),
+                "team-d".to_string()
+            ])
+        );
+    }
+
+    // Review round 2 (MR !3, Codex F10): the admitted limit is a Kubernetes quantity, not a decimal number.
+    #[test]
+    fn a_gpu_limit_is_read_as_a_kubernetes_quantity() {
+        for positive in [
+            "1", "4", "1k", "1e0", "1E3", "1e+2", "+2", "2.0", "1000m", "1Ki",
+        ] {
+            assert!(quantity_is_positive(positive), "{positive}");
+        }
+        for not_positive in [
+            "0", "0.0", "0k", "0e3", "-1", "", "abc", "1x", "1e", "1.2.3", ".", "1 ", "k",
+        ] {
+            assert!(!quantity_is_positive(not_positive), "{not_positive:?}");
+        }
+        for (limit, requested) in [("1k", true), ("1e0", true), ("0k", false)] {
+            let pod = admitted_workload_pod(
+                serde_json::json!({}),
+                serde_json::json!({"limits": {"nvidia.com/gpu": limit}}),
+            );
+            assert_eq!(workload_pod_requests_gpu(&pod), requested, "{limit}");
+        }
+    }
+
+    // Review round 2 (MR !3, Codex F11): the limit is on the size in bytes, not on the number of digits.
+    #[test]
+    fn shm_size_is_limited_by_its_size_in_bytes_not_by_its_digits() {
+        for good in [
+            "1073741824Ki",
+            "1048576Mi",
+            "1024Gi",
+            "8589934591Gi",
+            "9007199254740991Ki",
+        ] {
+            assert!(validate_shm_size(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "8589934592Gi",
+            "9007199254740992Ki",
+            "18014398509481984Ki",
+            "99999999999999999999Ki",
+        ] {
+            let error = validate_shm_size(bad).unwrap_err();
+            assert!(error.contains("8Ei"), "{bad}: {error}");
+        }
+    }
+
+    fn operator_plane_for_test() -> crate::config::KubernetesPeerPlaneConfig {
+        crate::config::KubernetesPeerPlaneConfig {
+            networks: vec!["100.65.0.0/16".to_string()],
+            port_range: crate::config::KubernetesPeerPortRange {
+                start: 32768,
+                end: 60999,
+            },
+            listen_ports: vec![6817],
+        }
+    }
+
+    // Review round 2 (MR !3, Claude F4 and Codex F13): one call from the admitted Pod to the GPU claim in
+    // the boundary configuration and to the peer-plane file in the bootstrap Secret.
+    fn generation_bootstrap_for(
+        pod: &Pod,
+        requested: bool,
+        operator: Option<&crate::config::KubernetesPeerPlaneConfig>,
+    ) -> Result<SandboxGenerationBootstrap, KubernetesDriverError> {
+        let mut spec = crate::isolation::boundary_spec_for_test();
+        // The caller's value must not count: start from the opposite of what the Pod says.
+        spec.gpu_requested = !workload_pod_requests_gpu(pod);
+        sandbox_generation_bootstrap(
+            pod,
+            requested,
+            operator,
+            spec,
+            "sandboxes",
+            &SandboxRuntimeNames::new("sandbox-1"),
+            "sandbox-1",
+            b"certificate".to_vec(),
+            b"key".to_vec(),
+            sandbox_owner_for_test("workload", "pod-uid"),
+        )
+    }
+
+    #[test]
+    fn an_admitted_gpu_member_pod_gets_the_gpu_claim_and_the_peer_plane_file() {
+        let plane = operator_plane_for_test();
+        let pod = admitted_workload_pod(
+            serde_json::json!({"openshell.ai/peer-group": "default"}),
+            serde_json::json!({"limits": {"nvidia.com/gpu": "1"}}),
+        );
+        let Ok(bootstrap) = generation_bootstrap_for(&pod, true, Some(&plane)) else {
+            panic!("a member with a GPU is provisioned");
+        };
+
+        assert!(bootstrap.peer_group_member);
+        assert_eq!(
+            bootstrap.provisioned.boundary_config.resource_claims["openshell.gpu"],
+            "true"
+        );
+        assert_eq!(
+            bootstrap.provisioned.runtime_descriptor.resource_claims["openshell.gpu"],
+            "true"
+        );
+        let data = bootstrap.sandbox_secret.data.unwrap();
+        assert_eq!(
+            data[crate::sandbox_runtime::PEER_PLANE_KEY].0,
+            plane.runtime_file()
+        );
+        // The Secret carries the provisioned boundary configuration, the one with the claim.
+        assert_eq!(
+            data[crate::sandbox_runtime::BOUNDARY_CONFIG_KEY].0,
+            bootstrap
+                .provisioned
+                .boundary_config
+                .encode()
+                .map_err(|error| error.to_string())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn an_admitted_pod_without_gpu_or_membership_gets_neither() {
+        let plane = operator_plane_for_test();
+        let pod = admitted_workload_pod(serde_json::json!({}), serde_json::json!({}));
+        let Ok(bootstrap) = generation_bootstrap_for(&pod, false, Some(&plane)) else {
+            panic!("an ordinary sandbox is provisioned");
+        };
+
+        assert!(!bootstrap.peer_group_member);
+        assert!(
+            !bootstrap
+                .provisioned
+                .boundary_config
+                .resource_claims
+                .contains_key("openshell.gpu")
+        );
+        assert!(
+            !bootstrap
+                .provisioned
+                .runtime_descriptor
+                .resource_claims
+                .contains_key("openshell.gpu")
+        );
+        assert!(
+            !bootstrap
+                .sandbox_secret
+                .data
+                .unwrap()
+                .contains_key(crate::sandbox_runtime::PEER_PLANE_KEY)
+        );
+    }
+
+    #[test]
+    fn a_generation_is_refused_when_request_pod_and_operator_do_not_agree() {
+        let plane = operator_plane_for_test();
+        let member = admitted_workload_pod(
+            serde_json::json!({"openshell.ai/peer-group": "default"}),
+            serde_json::json!({}),
+        );
+        let outsider = admitted_workload_pod(serde_json::json!({}), serde_json::json!({}));
+        for (pod, requested, operator) in [
+            (&member, false, Some(&plane)),
+            (&outsider, true, Some(&plane)),
+            (&member, true, None),
+        ] {
+            match generation_bootstrap_for(pod, requested, operator) {
+                Err(KubernetesDriverError::Precondition(error)) => {
+                    assert!(error.contains("peer"), "{error}");
+                }
+                Err(other) => panic!("requested={requested}: {other:?}"),
+                Ok(_) => panic!("requested={requested}: a generation was provisioned"),
+            }
+        }
+    }
+
+    // Review round 2 (MR !3, Codex F04 and Claude F5): the driver's calls for the peer-group policy against
+    // a Kubernetes API that answers from a script and records every request (method, path, query, body).
+    type ApiRequestLog =
+        Arc<std::sync::Mutex<Vec<(http::Method, String, String, serde_json::Value)>>>;
+
+    fn driver_with_scripted_api(
+        config: KubernetesComputeConfig,
+        responses: Vec<http::Response<kube::client::Body>>,
+    ) -> (KubernetesComputeDriver, ApiRequestLog) {
+        let log = ApiRequestLog::default();
+        let responses = Arc::new(std::sync::Mutex::new(VecDeque::from(responses)));
+        let service_log = log.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let log = service_log.clone();
+            let responses = responses.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = http_body_util::BodyExt::collect(body)
+                    .await
+                    .expect("a readable request body")
+                    .to_bytes();
+                log.lock().unwrap().push((
+                    parts.method,
+                    parts.uri.path().to_string(),
+                    // kube writes the query as "?&dryRun=All"; the leading "&" says nothing.
+                    parts
+                        .uri
+                        .query()
+                        .unwrap_or_default()
+                        .trim_start_matches('&')
+                        .to_string(),
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+                ));
+                let response = responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected Kubernetes API request");
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let client = Client::new(service, "openshell");
+        let driver = KubernetesComputeDriver {
+            client: client.clone(),
+            watch_client: client,
+            sandbox_api_version: Arc::new(OnceCell::new()),
+            lifecycle_gates: Arc::default(),
+            config,
+            network_trust_bundle: None,
+            operator_allowlist: None,
+            shared_supervisor: None,
+        };
+        (driver, log)
+    }
+
+    // A scripted API for a whole production path: the queued responses are served first, in order; once the
+    // queue is empty every further request gets a plain answer instead of a panic (GET: NotFound; POST, PUT,
+    // PATCH: the request body echoed back with a UID, a 201), until the Sandbox resource has been created;
+    // after that every request fails with a 500, so that the companions of the create stop at once and the
+    // path returns. The log holds every request as the strict API's does (review round 3, Claude F3).
+    fn driver_with_lenient_api(
+        config: KubernetesComputeConfig,
+        responses: Vec<http::Response<kube::client::Body>>,
+    ) -> (KubernetesComputeDriver, ApiRequestLog) {
+        let log = ApiRequestLog::default();
+        let responses = Arc::new(std::sync::Mutex::new(VecDeque::from(responses)));
+        let sandbox_created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let service_log = log.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let log = service_log.clone();
+            let responses = responses.clone();
+            let sandbox_created = sandbox_created.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = http_body_util::BodyExt::collect(body)
+                    .await
+                    .expect("a readable request body")
+                    .to_bytes();
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                let path = parts.uri.path().to_string();
+                log.lock().unwrap().push((
+                    parts.method.clone(),
+                    path.clone(),
+                    parts
+                        .uri
+                        .query()
+                        .unwrap_or_default()
+                        .trim_start_matches('&')
+                        .to_string(),
+                    body.clone(),
+                ));
+                let queued = responses.lock().unwrap().pop_front();
+                if let Some(response) = queued {
+                    return Ok::<_, std::convert::Infallible>(response);
+                }
+                if sandbox_created.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(failure_response(
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalError",
+                    ));
+                }
+                let last = path.rsplit('/').next().unwrap_or("object").to_string();
+                if parts.method == http::Method::GET {
+                    return Ok(kube_test_not_found("object", &last));
+                }
+                let mut echoed = body;
+                if echoed.is_object() {
+                    echoed["metadata"]["uid"] = serde_json::json!(format!("uid-of-{last}"));
+                    echoed["metadata"]["resourceVersion"] = serde_json::json!("1");
+                }
+                if parts.method == http::Method::POST && path.ends_with("/sandboxes") {
+                    sandbox_created.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(kube_test_response(http::StatusCode::CREATED, echoed))
+            }
+        });
+        let client = Client::new(service, "openshell");
+        let driver = KubernetesComputeDriver {
+            client: client.clone(),
+            watch_client: client,
+            sandbox_api_version: Arc::new(OnceCell::new()),
+            lifecycle_gates: Arc::default(),
+            config,
+            network_trust_bundle: None,
+            operator_allowlist: None,
+            shared_supervisor: None,
+        };
+        (driver, log)
+    }
+
+    fn requests_seen(log: &ApiRequestLog) -> Vec<String> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|(method, path, query, _)| format!("{method} {path} {query}"))
+            .collect()
+    }
+
+    const PEER_GROUP_POLICIES_PATH: &str =
+        "/apis/networking.k8s.io/v1/namespaces/sandboxes/networkpolicies";
+    const PEER_GROUP_POLICY_PATH: &str = "/apis/networking.k8s.io/v1/namespaces/sandboxes/networkpolicies/openshell-sandbox-peer-group";
+
+    /// The operator's plane, its policy as the API server would store it, and
+    /// what a mutating admission step could make of it: any pod of the
+    /// namespace as a peer.
+    fn peer_group_policy_fixtures() -> (
+        crate::config::KubernetesPeerPlaneConfig,
+        NetworkPolicy,
+        NetworkPolicy,
+    ) {
+        let plane = operator_plane_for_test();
+        let mut stored = crate::isolation::peer_group_network_policy(
+            "sandboxes",
+            &plane.listen_ports,
+            (plane.port_range.start, plane.port_range.end),
+        );
+        stored.metadata.uid = Some("uid-7".to_string());
+        stored.metadata.resource_version = Some("41".to_string());
+        let mut broadened = stored.clone();
+        broadened.spec.as_mut().unwrap().ingress.as_mut().unwrap()[0]
+            .from
+            .as_mut()
+            .unwrap()[0]
+            .pod_selector = Some(LabelSelector::default());
+        (plane, stored, broadened)
+    }
+
+    fn policy_response(
+        status: http::StatusCode,
+        policy: &NetworkPolicy,
+    ) -> http::Response<kube::client::Body> {
+        kube_test_response(status, serde_json::to_value(policy).unwrap())
+    }
+
+    fn failure_response(
+        status: http::StatusCode,
+        reason: &str,
+    ) -> http::Response<kube::client::Body> {
+        kube_test_response(
+            status,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Status",
+                "status": "Failure",
+                "message": format!("fixture {reason}"),
+                "reason": reason,
+                "code": status.as_u16()
+            }),
+        )
+    }
+
+    fn no_peer_group_policy() -> http::Response<kube::client::Body> {
+        kube_test_not_found("networkpolicies", "openshell-sandbox-peer-group")
+    }
+
+    /// The Pods of the namespace that carry the member label, as the API server lists them.
+    fn pods_with_the_label(items: Vec<serde_json::Value>) -> http::Response<kube::client::Body> {
+        kube_test_response(
+            http::StatusCode::OK,
+            serde_json::json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": items}),
+        )
+    }
+
+    fn no_pods_with_the_label() -> http::Response<kube::client::Body> {
+        pods_with_the_label(Vec::new())
+    }
+
+    /// A Pod with the member label; `owner` = the Sandbox UID it is the controller-owned workload of.
+    fn labelled_pod(name: &str, owner: Option<&str>) -> serde_json::Value {
+        let owners = owner.map_or(serde_json::json!([]), |uid| {
+            serde_json::json!([{"apiVersion": "agents.x-k8s.io/v1beta1", "kind": "Sandbox", "name": "s", "uid": uid, "controller": true}])
+        });
+        serde_json::json!({"metadata": {"name": name, "namespace": "sandboxes", "uid": format!("pod-{name}"),
+            "labels": {"openshell.ai/peer-group": "default"}, "ownerReferences": owners},
+            "spec": {"containers": [{"name": "agent", "image": "image"}]}})
+    }
+
+    const PEER_GROUP_PODS_PATH: &str = "/api/v1/namespaces/sandboxes/pods";
+
+    /// The requests after the Pod listing every policy check starts with (asserted here).
+    fn after_the_pod_listing(log: &ApiRequestLog) -> Vec<String> {
+        let seen = requests_seen(log);
+        assert!(
+            seen.first().is_some_and(|first| first
+                .starts_with(&format!("GET {PEER_GROUP_PODS_PATH} labelSelector="))
+                && first.contains("peer-group")),
+            "the Pods with the label are listed first: {seen:?}"
+        );
+        seen[1..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn the_peer_group_policy_is_created_only_after_a_dry_run_came_back_unchanged() {
+        let (plane, stored, _) = peer_group_policy_fixtures();
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &stored),
+                policy_response(http::StatusCode::CREATED, &stored),
+            ],
+        );
+
+        driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            after_the_pod_listing(&log),
+            [
+                format!("GET {PEER_GROUP_POLICY_PATH} "),
+                format!("POST {PEER_GROUP_POLICIES_PATH} dryRun=All"),
+                format!("POST {PEER_GROUP_POLICIES_PATH} "),
+            ]
+        );
+        let wanted_spec = serde_json::to_value(stored.spec.as_ref().unwrap()).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log[2].3["spec"], wanted_spec);
+        assert_eq!(log[3].3["spec"], wanted_spec);
+    }
+
+    // Review round 2 (MR !3, Codex F04, Critical): what admission would broaden is refused before it exists.
+    #[tokio::test]
+    async fn a_peer_group_policy_that_admission_would_broaden_is_never_stored() {
+        let (plane, _, broadened) = peer_group_policy_fixtures();
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &broadened),
+            ],
+        );
+
+        let error = driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, KubernetesDriverError::Precondition(text) if text.contains("nothing was created")),
+            "{error}"
+        );
+        assert_eq!(
+            after_the_pod_listing(&log),
+            [
+                format!("GET {PEER_GROUP_POLICY_PATH} "),
+                format!("POST {PEER_GROUP_POLICIES_PATH} dryRun=All"),
+            ],
+            "the only create sent was the dry run"
+        );
+    }
+
+    // Review round 2 (MR !3, Codex F04, Critical): a policy that was stored broader all the same is taken
+    // back, and only that object: the delete names its UID and resourceVersion.
+    #[tokio::test]
+    async fn a_peer_group_policy_stored_broader_than_wanted_is_removed_again() {
+        let (plane, stored, broadened) = peer_group_policy_fixtures();
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &stored),
+                policy_response(http::StatusCode::CREATED, &broadened),
+                deletion_done(),
+            ],
+        );
+
+        let error = driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, KubernetesDriverError::Precondition(text) if text.contains("removed it again") && !text.contains("IN FORCE")),
+            "{error}"
+        );
+        let seen = after_the_pod_listing(&log);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[3], format!("DELETE {PEER_GROUP_POLICY_PATH} "));
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log[4].3["preconditions"],
+            serde_json::json!({"resourceVersion": "41", "uid": "uid-7"})
+        );
+    }
+
+    /// The API server's answer to a delete that removed the object: a Status, not the object.
+    fn deletion_done() -> http::Response<kube::client::Body> {
+        kube_test_response(
+            http::StatusCode::OK,
+            serde_json::json!({"apiVersion": "v1", "kind": "Status", "status": "Success", "code": 200}),
+        )
+    }
+
+    // Review round 3 (MR !3, Codex F04, High): a deletion the API server only accepted (202, a finalizer
+    // holds the object) is not a removal; the policy is named as in force.
+    #[tokio::test]
+    async fn a_deletion_the_api_server_only_accepted_leaves_the_broadened_policy_in_force() {
+        let (plane, stored, broadened) = peer_group_policy_fixtures();
+        let mut pending = serde_json::to_value(&broadened).unwrap();
+        pending["metadata"]["deletionTimestamp"] = serde_json::json!("2026-12-01T00:00:00Z");
+        pending["metadata"]["finalizers"] = serde_json::json!(["review.example/pending"]);
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &stored),
+                policy_response(http::StatusCode::CREATED, &broadened),
+                kube_test_response(http::StatusCode::ACCEPTED, pending),
+            ],
+        );
+
+        let error = driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, KubernetesDriverError::Precondition(text)
+                if text.contains("accepted its deletion")
+                    && text.contains("review.example/pending")
+                    && text.contains("IN FORCE")
+                    && !text.contains("removed it again")),
+            "{error}"
+        );
+        let seen = after_the_pod_listing(&log);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[3], format!("DELETE {PEER_GROUP_POLICY_PATH} "));
+    }
+
+    // Review round 3 (MR !3, Codex F05, High): a lost reply to the real create is followed by a read
+    // back, never by silence: stored as wanted is fine, nothing stored is the lost reply's error, stored
+    // and different is in force and says that whose object it is cannot be told.
+    #[tokio::test]
+    async fn a_lost_reply_to_the_real_create_is_followed_by_a_read_back() {
+        let (plane, stored, broadened) = peer_group_policy_fixtures();
+        let lost = || failure_response(http::StatusCode::GATEWAY_TIMEOUT, "Timeout");
+
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &stored),
+                lost(),
+                policy_response(http::StatusCode::OK, &stored),
+            ],
+        );
+        driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap();
+        let seen = after_the_pod_listing(&log);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[3], format!("GET {PEER_GROUP_POLICY_PATH} "));
+
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &stored),
+                lost(),
+                policy_response(http::StatusCode::OK, &broadened),
+            ],
+        );
+        let error = driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, KubernetesDriverError::Precondition(text)
+                if text.contains("504") && text.contains("unknown") && text.contains("IN FORCE")
+                    && text.contains("kubectl -n sandboxes delete networkpolicy openshell-sandbox-peer-group")),
+            "{error}"
+        );
+        let seen = after_the_pod_listing(&log);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen.iter().all(|request| !request.starts_with("DELETE")));
+
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &stored),
+                lost(),
+                no_peer_group_policy(),
+            ],
+        );
+        let error = driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, KubernetesDriverError::Message(text) if text.contains("nothing is stored")),
+            "{error}"
+        );
+        assert_eq!(after_the_pod_listing(&log).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_broadened_peer_group_policy_that_cannot_be_removed_is_reported_as_in_force() {
+        let (plane, stored, broadened) = peer_group_policy_fixtures();
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &stored),
+                policy_response(http::StatusCode::CREATED, &broadened),
+                failure_response(http::StatusCode::FORBIDDEN, "Forbidden"),
+            ],
+        );
+
+        let error = driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, KubernetesDriverError::Precondition(text)
+                if text.contains("IN FORCE")
+                    && text.contains("kubectl -n sandboxes delete networkpolicy openshell-sandbox-peer-group")),
+            "{error}"
+        );
+        assert_eq!(after_the_pod_listing(&log).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_existing_peer_group_policy_is_compared_and_never_touched() {
+        let (plane, stored, broadened) = peer_group_policy_fixtures();
+
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                policy_response(http::StatusCode::OK, &stored),
+            ],
+        );
+        driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            after_the_pod_listing(&log),
+            [format!("GET {PEER_GROUP_POLICY_PATH} ")]
+        );
+
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                policy_response(http::StatusCode::OK, &broadened),
+            ],
+        );
+        let error = driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, KubernetesDriverError::Precondition(text) if text.contains("differs")),
+            "{error}"
+        );
+        assert_eq!(
+            after_the_pod_listing(&log),
+            [format!("GET {PEER_GROUP_POLICY_PATH} ")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_group_policy_another_writer_created_first_is_read_and_compared() {
+        let (plane, stored, broadened) = peer_group_policy_fixtures();
+
+        // Created between this gateway's read and its dry run.
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                failure_response(http::StatusCode::CONFLICT, "AlreadyExists"),
+                policy_response(http::StatusCode::OK, &stored),
+            ],
+        );
+        driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(after_the_pod_listing(&log).len(), 3);
+
+        // Created between the dry run and the create, and not what this gateway wants.
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &stored),
+                failure_response(http::StatusCode::CONFLICT, "AlreadyExists"),
+                policy_response(http::StatusCode::OK, &broadened),
+            ],
+        );
+        let error = driver
+            .ensure_peer_group_network_policy("sandboxes", &plane, &BTreeSet::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, KubernetesDriverError::Precondition(text) if text.contains("differs")),
+            "{error}"
+        );
+        let seen = after_the_pod_listing(&log);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen.iter().all(|request| !request.starts_with("DELETE")));
+    }
+
+    // Review round 2 (MR !3, Claude F5): a deleted policy comes back where a member lives, without a new
+    // member; a gateway without an operator peer plane asks the API nothing.
+    #[tokio::test]
+    async fn reconciliation_puts_a_deleted_peer_group_policy_back_where_a_member_lives() {
+        let (plane, stored, _) = peer_group_policy_fixtures();
+        let mut member = stored_sandbox(Some("true"), Some("default"));
+        member.metadata.namespace = Some("sandboxes".to_string());
+        let mut outsider = stored_sandbox(None, None);
+        outsider.metadata.namespace = Some("elsewhere".to_string());
+        let objects = [member, outsider];
+
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig {
+                peer_plane: Some(plane),
+                ..KubernetesComputeConfig::default()
+            },
+            vec![
+                no_pods_with_the_label(),
+                no_peer_group_policy(),
+                policy_response(http::StatusCode::CREATED, &stored),
+                policy_response(http::StatusCode::CREATED, &stored),
+            ],
+        );
+        driver.reconcile_peer_group_network_policies(&objects).await;
+        assert_eq!(
+            after_the_pod_listing(&log),
+            [
+                format!("GET {PEER_GROUP_POLICY_PATH} "),
+                format!("POST {PEER_GROUP_POLICIES_PATH} dryRun=All"),
+                format!("POST {PEER_GROUP_POLICIES_PATH} "),
+            ]
+        );
+
+        let (driver, log) =
+            driver_with_scripted_api(KubernetesComputeConfig::default(), Vec::new());
+        driver
+            .reconcile_peer_group_network_policies(&objects[1..])
+            .await;
+        assert!(requests_seen(&log).is_empty(), "no member: nothing to ask");
+    }
+
+    // Review round 3 (MR !3, Codex F08, High): without the operator's table, no sandbox may use the
+    // plane, running members included. The policy this gateway created is removed where a recorded
+    // member lives (by UID and resourceVersion); a policy without this gateway's labels is left and named.
+    #[tokio::test]
+    async fn without_an_operator_peer_plane_the_policy_is_removed_where_a_member_lives() {
+        let (_, stored, _) = peer_group_policy_fixtures();
+        let mut member = stored_sandbox(Some("true"), Some("default"));
+        member.metadata.namespace = Some("sandboxes".to_string());
+        let objects = [member];
+
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![
+                policy_response(http::StatusCode::OK, &stored),
+                deletion_done(),
+            ],
+        );
+        driver.reconcile_peer_group_network_policies(&objects).await;
+        assert_eq!(
+            requests_seen(&log),
+            [
+                format!("GET {PEER_GROUP_POLICY_PATH} "),
+                format!("DELETE {PEER_GROUP_POLICY_PATH} "),
+            ]
+        );
+        assert_eq!(
+            log.lock().unwrap()[1].3["preconditions"],
+            serde_json::json!({"resourceVersion": "41", "uid": "uid-7"})
+        );
+
+        let mut foreign = stored.clone();
+        foreign.metadata.labels = None;
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![policy_response(http::StatusCode::OK, &foreign)],
+        );
+        let error = driver
+            .remove_peer_group_network_policy("sandboxes")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, KubernetesDriverError::Precondition(text) if text.contains("does not carry this gateway's labels")),
+            "{error}"
+        );
+        assert_eq!(requests_seen(&log).len(), 1, "nothing was deleted");
+
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig::default(),
+            vec![no_peer_group_policy()],
+        );
+        driver.reconcile_peer_group_network_policies(&objects).await;
+        assert_eq!(requests_seen(&log).len(), 1, "absent: read, nothing else");
+    }
+
+    // Review round 2 (MR !3, Claude F5): the periodic reconciliation pass itself asks for the policy,
+    // right after it listed the Sandboxes.
+    #[tokio::test]
+    async fn the_sandbox_reconciliation_pass_checks_the_peer_group_policy() {
+        let (plane, stored, _) = peer_group_policy_fixtures();
+        let mut member = stored_sandbox(Some("true"), Some("default"));
+        member.metadata.namespace = Some("sandboxes".to_string());
+        let (driver, log) = driver_with_scripted_api(
+            KubernetesComputeConfig {
+                namespace: "sandboxes".to_string(),
+                workspace_mode: WorkspaceMode::Shared,
+                peer_plane: Some(plane),
+                ..KubernetesComputeConfig::default()
+            },
+            vec![
+                kube_test_response(
+                    http::StatusCode::OK,
+                    serde_json::json!({
+                        "apiVersion": "agents.x-k8s.io/v1beta1",
+                        "kind": "SandboxList",
+                        "metadata": {},
+                        "items": [serde_json::to_value(&member).unwrap()]
+                    }),
+                ),
+                no_pods_with_the_label(),
+                policy_response(http::StatusCode::OK, &stored),
+                kube_test_not_found("sandboxes", "sandbox-a"),
+            ],
+        );
+        driver
+            .sandbox_api_version
+            .set(SANDBOX_VERSION_V1BETA1)
+            .expect("set test Sandbox API version");
+
+        driver.reconcile_sandbox_runtime_resources().await;
+
+        let seen = requests_seen(&log);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(
+            seen[0]
+                .starts_with("GET /apis/agents.x-k8s.io/v1beta1/namespaces/sandboxes/sandboxes "),
+            "{seen:?}"
+        );
+        assert!(
+            seen[1].starts_with(&format!("GET {PEER_GROUP_PODS_PATH} labelSelector=")),
+            "{seen:?}"
+        );
+        assert_eq!(seen[2], format!("GET {PEER_GROUP_POLICY_PATH} "));
+        assert!(
+            seen[3].starts_with(
+                "GET /apis/agents.x-k8s.io/v1beta1/namespaces/sandboxes/sandboxes/sandbox-a"
+            ),
+            "{seen:?}"
+        );
+    }
+
+    // Review round 1 (MR !3, Codex F12): a template that already mounts /dev/shm gets one mount there, ours.
+    #[test]
+    fn shm_size_replaces_an_existing_dev_shm_mount_of_the_agent() {
+        let mut pod = serde_json::json!({"spec": {
+            "volumes": [{"name": "prior-shm", "emptyDir": {"medium": "Memory"}}],
+            "containers": [{"name": "agent", "volumeMounts": [
+                {"name": "prior-shm", "mountPath": "/dev/shm"},
+                {"name": "other", "mountPath": "/data"}
+            ]}]
+        }});
+        apply_shared_memory_volume(&mut pod, "8Gi");
+        let mounts = pod["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap();
+        let at_shm = mounts
+            .iter()
+            .filter(|mount| mount["mountPath"] == "/dev/shm")
+            .collect::<Vec<_>>();
+        assert_eq!(at_shm.len(), 1);
+        assert_eq!(at_shm[0]["name"], "openshell-shm");
+        assert!(mounts.iter().any(|mount| mount["mountPath"] == "/data"));
+    }
+
+    #[test]
+    fn a_workload_pod_is_in_the_peer_group_only_with_the_driver_label() {
+        let pod = |labels| admitted_workload_pod(labels, serde_json::json!({}));
+
+        assert!(workload_pod_in_peer_group(&pod(
+            serde_json::json!({"openshell.ai/peer-group": "default"})
+        )));
+        assert!(!workload_pod_in_peer_group(&pod(
+            serde_json::json!({"openshell.ai/peer-group": "other"})
+        )));
+        assert!(!workload_pod_in_peer_group(&pod(serde_json::json!({}))));
+    }
+
+    #[test]
+    fn the_gpu_capacity_precheck_applies_to_gpu_sandboxes_unless_turned_off() {
+        let on = KubernetesComputeConfig::default();
+        let off = KubernetesComputeConfig {
+            gpu_capacity_precheck: false,
+            ..KubernetesComputeConfig::default()
+        };
+
+        assert!(gpu_capacity_precheck_applies(&on, true));
+        assert!(!gpu_capacity_precheck_applies(&on, false));
+        assert!(!gpu_capacity_precheck_applies(&off, true));
+        assert!(!gpu_capacity_precheck_applies(&off, false));
+    }
+
+    #[test]
+    fn peer_plane_opt_in_needs_an_operator_peer_plane() {
+        let plane = crate::config::KubernetesPeerPlaneConfig {
+            networks: vec!["100.65.0.0/16".to_string()],
+            port_range: crate::config::KubernetesPeerPortRange {
+                start: 32768,
+                end: 60999,
+            },
+            listen_ports: vec![6817],
+        };
+
+        assert!(validate_peer_plane_request(false, None).is_ok());
+        assert!(validate_peer_plane_request(false, Some(&plane)).is_ok());
+        assert!(validate_peer_plane_request(true, Some(&plane)).is_ok());
+        let error = validate_peer_plane_request(true, None).unwrap_err();
+        assert!(error.contains("peer_plane"), "{error}");
+    }
+
+    #[test]
+    fn peer_plane_opt_in_labels_the_workload_pod_for_the_peer_group() {
+        let template = pod_driver_config_template(serde_json::json!({"peer_plane": true}));
+        let pod_template = render_default_pod(&template);
+
+        assert_eq!(
+            pod_template["metadata"]["labels"]["openshell.ai/peer-group"],
+            "default"
+        );
+    }
+
+    #[test]
+    fn without_opt_in_the_workload_pod_is_not_in_the_peer_group() {
+        let pod_template = render_default_pod(&SandboxTemplate::default());
+
+        assert!(
+            pod_template["metadata"]["labels"]
+                .get("openshell.ai/peer-group")
+                .is_none()
         );
     }
 

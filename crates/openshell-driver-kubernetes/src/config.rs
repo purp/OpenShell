@@ -286,6 +286,187 @@ fn is_dns_label(value: &str) -> bool {
         && !value.ends_with('-')
 }
 
+/// The peer plane an operator allows sandboxes of this gateway to opt in to.
+///
+/// A sandbox that opts in (`pod.peer_plane` in its driver config) may open
+/// ordinary TCP connections to, and accept them from, the other sandboxes
+/// that opted in, on these ports only. Everything else stays mediated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesPeerPlaneConfig {
+    /// Networks the peers live in, as CIDRs. Normally the cluster's pod range.
+    pub networks: Vec<String>,
+    /// Ports a peer may connect to besides the listen ports.
+    pub port_range: KubernetesPeerPortRange,
+    /// Ports a sandbox may listen on for its peers.
+    #[serde(default)]
+    pub listen_ports: Vec<u16>,
+}
+
+/// An inclusive TCP port range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesPeerPortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl KubernetesPeerPlaneConfig {
+    /// The Linux default range of kernel-chosen ports
+    /// (`net.ipv4.ip_local_port_range`).
+    pub const DEFAULT_EPHEMERAL_PORTS: (u16, u16) = (32768, 60999);
+
+    /// Check the operator's values without connecting to Kubernetes.
+    ///
+    /// The rules are the sandbox runtime's (`PeerPlane::from_bytes`), read
+    /// the way the runtime reads the file: a plane the gateway accepted but
+    /// the runtime refuses would leave every opted-in sandbox failing at
+    /// start. The gateway is stricter in three places: it wants a prefix
+    /// written in plain digits, an IPv4 network written as IPv4, and at most
+    /// `PEER_GROUP_POLICY_MAX_PORT_ENTRIES` folded port entries. One runtime
+    /// rule cannot be checked here because it depends on the pod: see
+    /// [`Self::ephemeral_range_warning`].
+    pub fn validate(&self) -> Result<(), String> {
+        const MINIMUM_PORT: u16 = 1024;
+        const MINIMUM_V4_PREFIX: u8 = 8;
+        const MINIMUM_V6_PREFIX: u8 = 32;
+        if self.networks.is_empty() {
+            return Err("peer_plane.networks must name at least one network".to_string());
+        }
+        for network in &self.networks {
+            let not_a_network =
+                || format!("peer_plane.networks entry {network:?} is not a network in CIDR form");
+            let Some((address, prefix)) = network.split_once('/') else {
+                return Err(not_a_network());
+            };
+            // Plain digits only: `u8::from_str` also takes "+16", the
+            // runtime's parser does not.
+            let plain_digits = !prefix.is_empty()
+                && prefix.bytes().all(|byte| byte.is_ascii_digit())
+                && (prefix.len() == 1 || !prefix.starts_with('0'));
+            let (true, Ok(address), Ok(prefix)) = (
+                plain_digits,
+                address.parse::<std::net::IpAddr>(),
+                prefix.parse::<u8>(),
+            ) else {
+                return Err(not_a_network());
+            };
+            // The family is the one written, as the runtime reads it: an
+            // IPv4-mapped IPv6 network is an IPv6 network there, with IPv6's
+            // minimum prefix and an IPv6 route to find. Refuse the spelling.
+            let (minimum, longest) = match address {
+                std::net::IpAddr::V4(_) => (MINIMUM_V4_PREFIX, 32),
+                std::net::IpAddr::V6(v6) => {
+                    if v6.to_ipv4_mapped().is_some() {
+                        return Err(format!(
+                            "peer_plane.networks entry {network:?} is an IPv4-mapped IPv6 network; write it as the IPv4 network"
+                        ));
+                    }
+                    (MINIMUM_V6_PREFIX, 128)
+                }
+            };
+            if !(minimum..=longest).contains(&prefix) {
+                return Err(format!(
+                    "peer_plane.networks entry {network:?} must have a prefix between /{minimum} and /{longest}"
+                ));
+            }
+            // The runtime judges the network address, host bits cleared:
+            // 0.0.0.1/8 is the network 0.0.0.0/8.
+            let address = peer_network_address(address, prefix);
+            let routable = !(address.is_loopback()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || matches!(address, std::net::IpAddr::V4(v4) if v4.is_broadcast()));
+            if !routable {
+                return Err(format!(
+                    "peer_plane.networks entry {network:?} is not a routable unicast network"
+                ));
+            }
+            // The runtime finds the pod's address towards a network with a route lookup that names
+            // no interface; a link-local destination has no route without one (review round 3,
+            // Codex F11). The runtime's parser accepts these networks; the gateway is stricter.
+            let link_local = match address {
+                std::net::IpAddr::V4(v4) => v4.is_link_local(),
+                std::net::IpAddr::V6(v6) => v6.is_unicast_link_local(),
+            };
+            if link_local {
+                return Err(format!(
+                    "peer_plane.networks entry {network:?} is a link-local network; the runtime's route lookup towards it names no interface"
+                ));
+            }
+        }
+        if self.port_range.start < MINIMUM_PORT || self.port_range.start > self.port_range.end {
+            return Err(format!(
+                "peer_plane.port_range must be an ordered range of ports starting at {MINIMUM_PORT} or above"
+            ));
+        }
+        if let Some(port) = self.listen_ports.iter().find(|port| **port < MINIMUM_PORT) {
+            return Err(format!(
+                "peer_plane.listen_ports entry {port} is below {MINIMUM_PORT}"
+            ));
+        }
+        let entries = crate::isolation::peer_group_port_spans(
+            &self.listen_ports,
+            (self.port_range.start, self.port_range.end),
+        )
+        .len();
+        if entries > crate::isolation::PEER_GROUP_POLICY_MAX_PORT_ENTRIES {
+            return Err(format!(
+                "peer_plane folds into {entries} NetworkPolicy port entries; network policy agents program at most {} per peer",
+                crate::isolation::PEER_GROUP_POLICY_MAX_PORT_ENTRIES
+            ));
+        }
+        Ok(())
+    }
+
+    /// What [`Self::validate`] cannot check. The sandbox runtime refuses to
+    /// start unless the pod's `net.ipv4.ip_local_port_range` lies inside
+    /// `port_range`, and the gateway cannot read a node's setting. This gives
+    /// the warning to log when `port_range` does not even contain the Linux
+    /// default, and `None` when it does.
+    #[must_use]
+    pub fn ephemeral_range_warning(&self) -> Option<String> {
+        let (low, high) = Self::DEFAULT_EPHEMERAL_PORTS;
+        let contains_default = self.port_range.start <= low && high <= self.port_range.end;
+        (!contains_default).then(|| {
+            format!(
+                "peer_plane.port_range {}-{} does not contain the Linux default net.ipv4.ip_local_port_range {low}-{high}: unless every node sets a range inside it, the runtime of each peer-plane sandbox refuses to start",
+                self.port_range.start, self.port_range.end
+            )
+        })
+    }
+
+    /// The file the sandbox runtime reads. `@pod-ip` stands for the pod's own
+    /// address, which only the runtime knows when the pod has started.
+    #[must_use]
+    pub fn runtime_file(&self) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "local_addresses": ["@pod-ip"],
+            "peer_networks": self.networks,
+            "port_range": {"start": self.port_range.start, "end": self.port_range.end},
+            "listen_ports": self.listen_ports,
+        }))
+        .expect("a peer plane serializes to JSON")
+    }
+}
+
+/// The network address of `address/prefix`: the host bits cleared.
+fn peer_network_address(address: std::net::IpAddr, prefix: u8) -> std::net::IpAddr {
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            let host_bits = 32_u32.saturating_sub(u32::from(prefix));
+            let mask = u32::MAX.checked_shl(host_bits).unwrap_or(0);
+            std::net::Ipv4Addr::from(u32::from(v4) & mask).into()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let host_bits = 128_u32.saturating_sub(u32::from(prefix));
+            let mask = u128::MAX.checked_shl(host_bits).unwrap_or(0);
+            std::net::Ipv6Addr::from(u128::from(v6) & mask).into()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KubernetesComputeConfig {
@@ -470,6 +651,14 @@ pub struct KubernetesComputeConfig {
     /// When empty and `sandbox_uid` is set, defaults to the resolved UID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_gid: Option<u32>,
+    /// Peer plane that sandboxes may opt in to. Absent (default) = no sandbox
+    /// of this gateway can talk to another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_plane: Option<KubernetesPeerPlaneConfig>,
+    /// Refuse a GPU sandbox when no node offers a GPU right now (default).
+    /// Turn off where GPU nodes are added on demand by a cluster autoscaler:
+    /// there no node offers a GPU until a sandbox pod is waiting for one.
+    pub gpu_capacity_precheck: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -558,6 +747,8 @@ impl Default for KubernetesComputeConfig {
             provider_spiffe_workload_api_socket_path: String::new(),
             sandbox_uid: None,
             sandbox_gid: None,
+            peer_plane: None,
+            gpu_capacity_precheck: true,
         }
     }
 }
@@ -574,6 +765,9 @@ impl KubernetesComputeConfig {
         self.validate_upstream_proxy_config()?;
         self.validate_allowed_pod_annotations()?;
         self.validate_allowed_pod_labels()?;
+        if let Some(peer_plane) = &self.peer_plane {
+            peer_plane.validate()?;
+        }
         self.ipv6_egress_config().validate()
     }
 
@@ -1430,6 +1624,207 @@ mod tests {
         });
         let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.service_account_name, "openshell-sandbox");
+    }
+
+    // MARS-6856: the operator defines the peer plane; a sandbox can only opt in to it.
+    #[test]
+    fn serde_accepts_an_operator_peer_plane() {
+        let json = serde_json::json!({
+            "peer_plane": {
+                "networks": ["100.65.0.0/16"],
+                "port_range": {"start": 32768, "end": 60999},
+                "listen_ports": [6817, 6818, 29500]
+            }
+        });
+        serde_json::from_value::<KubernetesComputeConfig>(json)
+            .expect("an operator peer plane is valid driver configuration");
+    }
+
+    // MARS-6856: on a cluster whose GPU nodes are added on demand, no node offers a GPU until a sandbox asks.
+    #[test]
+    fn the_gpu_capacity_precheck_is_on_unless_the_operator_turns_it_off() {
+        assert!(KubernetesComputeConfig::default().gpu_capacity_precheck);
+        let config: KubernetesComputeConfig =
+            serde_json::from_value(serde_json::json!({"gpu_capacity_precheck": false})).unwrap();
+        assert!(!config.gpu_capacity_precheck);
+    }
+
+    fn operator_peer_plane(networks: &[&str], start: u16, end: u16) -> KubernetesPeerPlaneConfig {
+        KubernetesPeerPlaneConfig {
+            networks: networks.iter().map(ToString::to_string).collect(),
+            port_range: KubernetesPeerPortRange { start, end },
+            listen_ports: vec![6817, 29500],
+        }
+    }
+
+    #[test]
+    fn peer_plane_is_off_unless_the_operator_defines_one() {
+        assert!(KubernetesComputeConfig::default().peer_plane.is_none());
+    }
+
+    #[test]
+    fn an_operator_peer_plane_renders_the_runtime_file() {
+        let plane = operator_peer_plane(&["100.65.0.0/16"], 32768, 60999);
+        let file: serde_json::Value = serde_json::from_slice(&plane.runtime_file()).unwrap();
+
+        assert_eq!(
+            file,
+            serde_json::json!({
+                "version": 1,
+                "local_addresses": ["@pod-ip"],
+                "peer_networks": ["100.65.0.0/16"],
+                "port_range": {"start": 32768, "end": 60999},
+                "listen_ports": [6817, 29500]
+            })
+        );
+    }
+
+    #[test]
+    fn an_operator_peer_plane_must_name_real_networks_and_an_ordered_port_range() {
+        operator_peer_plane(&["100.65.0.0/16", "fd00::/48"], 32768, 60999)
+            .validate()
+            .unwrap();
+        for (networks, start, end) in [
+            (&[][..], 32768, 60999),
+            (&["not-a-network"][..], 32768, 60999),
+            (&["100.65.0.0"][..], 32768, 60999),
+            (&["100.65.0.0/33"][..], 32768, 60999),
+            (&["0.0.0.0/0"][..], 32768, 60999),
+            (&["100.65.0.0/16"][..], 60999, 32768),
+            (&["100.65.0.0/16"][..], 0, 60999),
+            // Review round 1 (MR !3, F1): the runtime refuses what the gateway accepted. Same rules here.
+            (&["100.65.0.0/16"][..], 1000, 60999),
+            (&["10.0.0.0/7"][..], 32768, 60999),
+            (&["fd00::/16"][..], 32768, 60999),
+            (&["127.0.0.0/8"][..], 32768, 60999),
+            (&["224.0.0.0/8"][..], 32768, 60999),
+            (&["0.0.0.0/8"][..], 32768, 60999),
+            (&["::/32"][..], 32768, 60999),
+        ] {
+            let error = operator_peer_plane(networks, start, end)
+                .validate()
+                .unwrap_err();
+            assert!(
+                error.contains("peer_plane"),
+                "{networks:?} {start} {end}: {error}"
+            );
+        }
+    }
+
+    // Review round 2 (MR !3, Claude F3 and Codex F09): one table of operator peer planes, shared with the
+    // sandbox runtime's `the_runtime_decides_the_shared_peer_plane_cases_as_the_table_says`. Each row says
+    // what this check and the runtime's parser decide; no row may be accepted here and refused there.
+    /// A row of `peer_plane_parity_cases.in`: networks, port range start and end, listen ports, the
+    /// gateway accepts, the runtime accepts.
+    type PeerPlaneCase<'a> = (&'a [&'a str], u16, u16, &'a [u16], bool, bool);
+
+    #[test]
+    fn the_gateway_accepts_only_peer_planes_the_runtime_accepts() {
+        let cases: &[PeerPlaneCase<'_>] =
+            &include!("../../openshell-sandbox/src/peer_plane_parity_cases.in");
+        assert!(cases.len() >= 20, "the table was read");
+        for (networks, start, end, listen_ports, gateway_accepts, runtime_accepts) in cases {
+            assert!(
+                !*gateway_accepts || *runtime_accepts,
+                "{networks:?} {start}-{end} {listen_ports:?}: the gateway may not accept what the runtime refuses"
+            );
+            let mut plane = operator_peer_plane(networks, *start, *end);
+            plane.listen_ports = listen_ports.to_vec();
+            let decided = plane.validate();
+            assert_eq!(
+                decided.is_ok(),
+                *gateway_accepts,
+                "{networks:?} {start}-{end} {listen_ports:?}: {decided:?}"
+            );
+            if let Err(error) = decided {
+                assert!(error.contains("peer_plane"), "{error}");
+            }
+        }
+    }
+
+    // Review round 2 (MR !3, Codex F09): the gateway judges a network in the family it is written in.
+    #[test]
+    fn an_ipv4_mapped_ipv6_peer_network_is_refused_by_name() {
+        for network in [
+            "::ffff:192.0.2.7/24",
+            "::ffff:10.0.0.0/104",
+            "::ffff:a00:0/104",
+        ] {
+            let error = operator_peer_plane(&[network], 32768, 60999)
+                .validate()
+                .unwrap_err();
+            assert!(error.contains("IPv4-mapped"), "{network}: {error}");
+        }
+        for network in [
+            "100.65.0.0/+16",
+            "100.65.0.0/016",
+            "100.65.0.0/ 16",
+            "100.65.0.0/",
+        ] {
+            let error = operator_peer_plane(&[network], 32768, 60999)
+                .validate()
+                .unwrap_err();
+            assert!(error.contains("CIDR"), "{network}: {error}");
+        }
+    }
+
+    // Review round 2 (MR !3, Claude F3): the runtime also wants the pod's ip_local_port_range inside
+    // port_range. The gateway cannot read a node's setting; it warns when the Linux default is not inside.
+    #[test]
+    fn a_port_range_that_misses_the_default_ephemeral_ports_gets_a_warning() {
+        assert_eq!(
+            operator_peer_plane(&["100.65.0.0/16"], 32768, 60999).ephemeral_range_warning(),
+            None
+        );
+        assert_eq!(
+            operator_peer_plane(&["100.65.0.0/16"], 1024, 65535).ephemeral_range_warning(),
+            None
+        );
+        for (start, end) in [(49152, 60999), (32768, 50000), (40000, 45000)] {
+            let plane = operator_peer_plane(&["100.65.0.0/16"], start, end);
+            plane.validate().unwrap();
+            let warning = plane
+                .ephemeral_range_warning()
+                .unwrap_or_else(|| panic!("{start}-{end} needs a warning"));
+            assert!(
+                warning.contains("32768-60999") && warning.contains(&format!("{start}-{end}")),
+                "{warning}"
+            );
+        }
+    }
+
+    // Review round 1 (MR !3, F1): the runtime refuses listen ports below 1024; the gateway must too.
+    #[test]
+    fn an_operator_peer_plane_rejects_listen_ports_below_1024() {
+        let mut plane = operator_peer_plane(&["100.65.0.0/16"], 32768, 60999);
+        plane.listen_ports = vec![6817, 22];
+        let error = plane.validate().unwrap_err();
+        assert!(error.contains("1024"), "{error}");
+        plane.listen_ports = vec![1024, 6817];
+        plane.validate().unwrap();
+    }
+
+    // Review round 1 (MR !3, F6): the AWS network policy agent programs 24 port entries per peer and drops
+    // traffic on the rest. A plane whose folded policy needs more is refused at start, not found on the wire.
+    #[test]
+    fn an_operator_peer_plane_must_fold_into_at_most_24_policy_port_entries() {
+        let mut plane = operator_peer_plane(&["100.65.0.0/16"], 32768, 60999);
+        plane.listen_ports = (2000u16..2046).step_by(2).collect(); // 23 single entries + the range = 24
+        plane.validate().unwrap();
+        plane.listen_ports = (2000u16..2048).step_by(2).collect(); // 24 + the range = 25
+        let error = plane.validate().unwrap_err();
+        assert!(error.contains("24"), "{error}");
+    }
+
+    #[test]
+    fn startup_validation_rejects_a_bad_operator_peer_plane() {
+        let config = KubernetesComputeConfig {
+            peer_plane: Some(operator_peer_plane(&[], 32768, 60999)),
+            ..KubernetesComputeConfig::default()
+        };
+
+        let error = config.validate_configuration().unwrap_err();
+        assert!(error.contains("peer_plane"), "{error}");
     }
 
     #[test]

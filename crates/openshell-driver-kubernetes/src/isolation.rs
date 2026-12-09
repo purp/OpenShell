@@ -106,6 +106,123 @@ pub const BOUNDARY_PAIR_LABEL: &str = "openshell.ai/boundary-pair";
 /// Label distinguishing the two pods in a sandbox generation.
 pub const BOUNDARY_ROLE_LABEL: &str = "openshell.ai/boundary-role";
 
+/// Label the driver puts on a workload pod that opted in to the operator's
+/// peer plane. Callers cannot set it: `openshell.ai` label keys are reserved.
+pub const PEER_GROUP_LABEL: &str = "openshell.ai/peer-group";
+/// The one peer group a namespace has.
+pub const PEER_GROUP_DEFAULT: &str = "default";
+/// Name of the policy that lets peer-group members reach each other.
+pub const PEER_GROUP_POLICY_NAME: &str = "openshell-sandbox-peer-group";
+/// Component label of that policy, next to `openshell.ai/managed-by`.
+pub const PEER_GROUP_POLICY_COMPONENT: &str = "sandbox-peer-group";
+/// Most port entries the peer-group policy may have per peer.
+///
+/// The AWS network policy agent programs 24 and silently drops traffic on the
+/// rest (seen on EKS with 36); other engines are not known to allow fewer.
+pub const PEER_GROUP_POLICY_MAX_PORT_ENTRIES: usize = 24;
+
+/// Whether the policy the API server holds has the spec this gateway wants.
+///
+/// Applies to a policy just created and to one found under the name. Metadata
+/// the server adds (uid, resourceVersion, timestamps) does not count; a
+/// missing spec does.
+#[must_use]
+pub fn peer_group_policy_matches(existing: &NetworkPolicy, wanted: &NetworkPolicy) -> bool {
+    existing.spec.is_some() && existing.spec == wanted.spec
+}
+
+/// The operator's ports as the fewest inclusive spans: listen ports the range
+/// already covers are dropped, and neighbouring ports, the range included,
+/// become one span. Sorted by port.
+///
+/// Some policy engines limit the entries per peer
+/// (`PEER_GROUP_POLICY_MAX_PORT_ENTRIES`); the gateway's configuration check
+/// refuses a plane that folds into more.
+pub(crate) fn peer_group_port_spans(
+    listen_ports: &[u16],
+    port_range: (u16, u16),
+) -> Vec<(u16, u16)> {
+    let mut ports = listen_ports
+        .iter()
+        .copied()
+        .filter(|port| !(port_range.0..=port_range.1).contains(port))
+        .map(|port| (port, port))
+        .collect::<Vec<_>>();
+    ports.push(port_range);
+    ports.sort_unstable();
+    ports.dedup();
+    let mut spans: Vec<(u16, u16)> = Vec::new();
+    for (start, end) in ports {
+        match spans.last_mut() {
+            Some((_, last_end)) if last_end.checked_add(1) == Some(start) => *last_end = end,
+            _ => spans.push((start, end)),
+        }
+    }
+    spans
+}
+
+/// Render the policy that lets the members of the peer group reach each
+/// other, and nobody else, on the operator's ports.
+///
+/// Kubernetes adds this to the namespace-wide workload fence, which stays as
+/// it is: a workload pod outside the group still has no egress and accepts
+/// only its supervisor.
+#[must_use]
+pub fn peer_group_network_policy(
+    namespace: &str,
+    listen_ports: &[u16],
+    port_range: (u16, u16),
+) -> NetworkPolicy {
+    let members = LabelSelector {
+        match_labels: Some(BTreeMap::from([(
+            PEER_GROUP_LABEL.to_string(),
+            PEER_GROUP_DEFAULT.to_string(),
+        )])),
+        ..Default::default()
+    };
+    let peers = vec![NetworkPolicyPeer {
+        pod_selector: Some(members.clone()),
+        ..Default::default()
+    }];
+    let ports = peer_group_port_spans(listen_ports, port_range)
+        .into_iter()
+        .map(|(start, end)| NetworkPolicyPort {
+            port: Some(IntOrString::Int(i32::from(start))),
+            end_port: (end != start).then(|| i32::from(end)),
+            protocol: Some("TCP".to_string()),
+        })
+        .collect::<Vec<_>>();
+    NetworkPolicy {
+        metadata: ObjectMeta {
+            name: Some(PEER_GROUP_POLICY_NAME.to_string()),
+            namespace: Some(namespace.to_string()),
+            labels: Some(BTreeMap::from([
+                (
+                    "openshell.ai/managed-by".to_string(),
+                    "openshell".to_string(),
+                ),
+                (
+                    "openshell.ai/component".to_string(),
+                    PEER_GROUP_POLICY_COMPONENT.to_string(),
+                ),
+            ])),
+            ..Default::default()
+        },
+        spec: Some(NetworkPolicySpec {
+            pod_selector: Some(members),
+            policy_types: Some(vec!["Ingress".to_string(), "Egress".to_string()]),
+            ingress: Some(vec![NetworkPolicyIngressRule {
+                from: Some(peers.clone()),
+                ports: Some(ports.clone()),
+            }]),
+            egress: Some(vec![NetworkPolicyEgressRule {
+                to: Some(peers),
+                ports: Some(ports),
+            }]),
+        }),
+    }
+}
+
 const WORKLOAD_ROLE: &str = "workload";
 const SUPERVISOR_ROLE: &str = "supervisor";
 
@@ -408,6 +525,10 @@ pub struct KubernetesSandboxRuntimeBoundarySpec {
     pub host_gateway_ip: Option<IpAddr>,
     pub workload_identity: ResolvedWorkloadIdentity,
     pub child_env: HashMap<String, String>,
+    /// The admitted workload Pod asks for a GPU. Sets the same claim the
+    /// Docker, Podman and VM drivers set, so the runtime accepts the device
+    /// groups a GPU container runtime adds and grants the GPU device files.
+    pub gpu_requested: bool,
 }
 
 /// Protected workload-pod config and matching sandbox-runtime descriptor.
@@ -448,6 +569,12 @@ impl KubernetesSandboxRuntimeBoundarySpec {
                 self.egress_policy_resource_version,
             ),
         ]);
+        if self.gpu_requested {
+            resource_claims.insert(
+                openshell_sandbox_backend::GPU_RESOURCE_CLAIM.to_string(),
+                "true".to_string(),
+            );
+        }
         let mut supervisor_namespace = None;
         let mut shared_port = None;
         let (listener, transport) = match self.control_path {
@@ -582,6 +709,55 @@ impl KubernetesSandboxRuntimeBoundarySpec {
     }
 }
 
+/// A complete boundary spec for unit tests, here and in the driver: every
+/// field set, no GPU requested.
+#[cfg(test)]
+pub(crate) fn boundary_spec_for_test() -> KubernetesSandboxRuntimeBoundarySpec {
+    KubernetesSandboxRuntimeBoundarySpec {
+        boundary_id: "sandbox-1".to_string(),
+        generation: "generation-1".to_string(),
+        session_id: openshell_core::SandboxSessionId::new(),
+        session_rotation: openshell_core::jwt::SessionRotation::new(1).unwrap(),
+        auth_epoch: openshell_core::jwt::CredentialEpoch::new(1).unwrap(),
+        gateway_id: "gateway-1".to_string(),
+        verification_keys: vec![GatewayVerificationKey {
+            key_id: "key-1".to_string(),
+            public_key_pem: "public-key".to_string(),
+        }],
+        namespace_uid: "namespace-uid".to_string(),
+        sandbox_resource_uid: "sandbox-resource-uid".to_string(),
+        workload_pod_uid: "pod-uid".to_string(),
+        workload_pod_uid_path: PathBuf::from("/.openshell/pod-identity/uid"),
+        supervisor: KubernetesSupervisorClaim::Pod("supervisor-pod-uid".to_string()),
+        egress_policy_uid: "network-policy-uid".to_string(),
+        egress_policy_resource_version: "1945".to_string(),
+        control_path: KubernetesControlPath::SupervisorInitiated {
+            boundary_listener: "0.0.0.0:5500".parse().expect("valid listener"),
+            control_authority: "os-boundary-sandbox.default.svc:5500".to_string(),
+            control_address: "10.42.0.7:5500".parse().expect("valid target"),
+        },
+        sandbox_tls: SandboxTlsServerConfig {
+            certificate_chain_path: PathBuf::from("/run/boundary/tls.crt"),
+            private_key_path: PathBuf::from("/run/boundary/tls.key"),
+        },
+        supervisor_tls: SandboxTlsClientConfig {
+            server_name: "boundary.sandbox.openshell".to_string(),
+            trust_anchor_pem: "test-ca".to_string(),
+        },
+        host_gateway_ip: Some("10.42.0.1".parse().expect("valid gateway IP")),
+        workload_identity: ResolvedWorkloadIdentity::new(
+            1000,
+            1000,
+            vec![1000],
+            "kubernetes-config".to_string(),
+            "sandbox:sandbox-resource-uid".to_string(),
+        )
+        .unwrap(),
+        child_env: HashMap::new(),
+        gpu_requested: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,48 +811,176 @@ mod tests {
     }
 
     fn spec() -> KubernetesSandboxRuntimeBoundarySpec {
-        KubernetesSandboxRuntimeBoundarySpec {
-            boundary_id: "sandbox-1".to_string(),
-            generation: "generation-1".to_string(),
-            session_id: openshell_core::SandboxSessionId::new(),
-            session_rotation: openshell_core::jwt::SessionRotation::new(1).unwrap(),
-            auth_epoch: openshell_core::jwt::CredentialEpoch::new(1).unwrap(),
-            gateway_id: "gateway-1".to_string(),
-            verification_keys: vec![GatewayVerificationKey {
-                key_id: "key-1".to_string(),
-                public_key_pem: "public-key".to_string(),
-            }],
-            namespace_uid: "namespace-uid".to_string(),
-            sandbox_resource_uid: "sandbox-resource-uid".to_string(),
-            workload_pod_uid: "pod-uid".to_string(),
-            workload_pod_uid_path: PathBuf::from("/.openshell/pod-identity/uid"),
-            supervisor: KubernetesSupervisorClaim::Pod("supervisor-pod-uid".to_string()),
-            egress_policy_uid: "network-policy-uid".to_string(),
-            egress_policy_resource_version: "1945".to_string(),
-            control_path: KubernetesControlPath::SupervisorInitiated {
-                boundary_listener: "0.0.0.0:5500".parse().expect("valid listener"),
-                control_authority: "os-boundary-sandbox.default.svc:5500".to_string(),
-                control_address: "10.42.0.7:5500".parse().expect("valid target"),
-            },
-            sandbox_tls: SandboxTlsServerConfig {
-                certificate_chain_path: PathBuf::from("/run/boundary/tls.crt"),
-                private_key_path: PathBuf::from("/run/boundary/tls.key"),
-            },
-            supervisor_tls: SandboxTlsClientConfig {
-                server_name: "boundary.sandbox.openshell".to_string(),
-                trust_anchor_pem: "test-ca".to_string(),
-            },
-            host_gateway_ip: Some("10.42.0.1".parse().expect("valid gateway IP")),
-            workload_identity: ResolvedWorkloadIdentity::new(
-                1000,
-                1000,
-                vec![1000],
-                "kubernetes-config".to_string(),
-                "sandbox:sandbox-resource-uid".to_string(),
-            )
-            .unwrap(),
-            child_env: HashMap::new(),
+        boundary_spec_for_test()
+    }
+
+    // MARS-6856: the GPU claim, as the Docker, Podman and VM drivers already set it.
+    #[test]
+    fn a_gpu_request_adds_the_gpu_resource_claim() {
+        let mut requested = spec();
+        requested.gpu_requested = true;
+        let provisioned = requested.provision().unwrap();
+
+        assert_eq!(
+            provisioned.boundary_config.resource_claims["openshell.gpu"],
+            "true"
+        );
+        assert_eq!(
+            provisioned.runtime_descriptor.resource_claims["openshell.gpu"],
+            "true"
+        );
+    }
+
+    #[test]
+    fn without_a_gpu_request_there_is_no_gpu_resource_claim() {
+        let provisioned = spec().provision().unwrap();
+
+        assert!(
+            !provisioned
+                .boundary_config
+                .resource_claims
+                .contains_key("openshell.gpu")
+        );
+        assert!(
+            !provisioned
+                .runtime_descriptor
+                .resource_claims
+                .contains_key("openshell.gpu")
+        );
+    }
+
+    // MARS-6856: one policy for the sandboxes that opted in to the operator's peer plane.
+    #[test]
+    fn the_peer_group_policy_admits_members_both_ways_on_the_operator_ports_only() {
+        let policy = peer_group_network_policy("sandboxes", &[6817, 29500], (32768, 60999));
+
+        assert_eq!(
+            policy.metadata.name.as_deref(),
+            Some(PEER_GROUP_POLICY_NAME)
+        );
+        assert_eq!(policy.metadata.namespace.as_deref(), Some("sandboxes"));
+        let spec = policy.spec.unwrap();
+        let members = Some(BTreeMap::from([(
+            PEER_GROUP_LABEL.to_string(),
+            PEER_GROUP_DEFAULT.to_string(),
+        )]));
+        assert_eq!(spec.pod_selector.unwrap().match_labels, members);
+        assert_eq!(
+            spec.policy_types,
+            Some(vec!["Ingress".to_string(), "Egress".to_string()])
+        );
+        let ingress = spec.ingress.unwrap();
+        let egress = spec.egress.unwrap();
+        assert_eq!((ingress.len(), egress.len()), (1, 1));
+        for peers in [
+            ingress[0].from.as_ref().unwrap(),
+            egress[0].to.as_ref().unwrap(),
+        ] {
+            assert_eq!(peers.len(), 1);
+            assert_eq!(
+                peers[0].pod_selector.as_ref().unwrap().match_labels,
+                members
+            );
+            assert!(peers[0].namespace_selector.is_none());
+            assert!(peers[0].ip_block.is_none());
         }
+        let ports = ingress[0].ports.as_ref().unwrap();
+        let rendered = ports
+            .iter()
+            .map(|port| match port.port {
+                Some(IntOrString::Int(number)) => (number, port.end_port),
+                _ => panic!("a numeric port"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            vec![(6817, None), (29500, None), (32768, Some(60999))]
+        );
+        assert!(
+            ports
+                .iter()
+                .all(|port| port.protocol.as_deref() == Some("TCP"))
+        );
+        assert_eq!(egress[0].ports, ingress[0].ports);
+    }
+
+    // Found on EKS: the AWS network policy agent programs at most 24 port entries per peer, and drops traffic
+    // on the entries beyond that. The policy therefore uses as few entries as it can.
+    #[test]
+    fn the_peer_group_policy_folds_listen_ports_into_as_few_entries_as_possible() {
+        let mut listen_ports = vec![6818, 6817, 29500, 40000, 6817];
+        listen_ports.extend(60001..=60032);
+        let policy = peer_group_network_policy("sandboxes", &listen_ports, (32768, 60999));
+
+        let rendered = policy.spec.unwrap().ingress.unwrap()[0]
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|port| match port.port {
+                Some(IntOrString::Int(number)) => (number, port.end_port),
+                _ => panic!("a numeric port"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            vec![(6817, Some(6818)), (29500, None), (32768, Some(60999))]
+        );
+    }
+
+    // Review round 1 (MR !3, Codex F11): a listen port next to the range folds into it, on either side.
+    #[test]
+    fn listen_ports_adjacent_to_the_port_range_fold_into_it() {
+        assert_eq!(
+            peer_group_port_spans(&[32767], (32768, 60999)),
+            vec![(32767, 60999)]
+        );
+        assert_eq!(
+            peer_group_port_spans(&[61000, 61001], (32768, 60999)),
+            vec![(32768, 61001)]
+        );
+        assert_eq!(
+            peer_group_port_spans(&[6817, 32767, 61000], (32768, 60999)),
+            vec![(6817, 6817), (32767, 61000)]
+        );
+        let mut listen: Vec<u16> = (0u16..23).map(|i| 1000 + 2 * i).collect();
+        listen.push(32767);
+        assert_eq!(
+            peer_group_port_spans(&listen, (32768, 60999)).len(),
+            PEER_GROUP_POLICY_MAX_PORT_ENTRIES
+        );
+    }
+
+    // Review round 1 (MR !3, F7): the policy carries OpenShell's labels, so an operator can find and remove it.
+    #[test]
+    fn the_peer_group_policy_is_labelled_as_openshell_managed() {
+        let policy = peer_group_network_policy("sandboxes", &[6817], (32768, 60999));
+        let labels = policy.metadata.labels.unwrap();
+        assert_eq!(
+            labels.get("openshell.ai/managed-by").map(String::as_str),
+            Some("openshell")
+        );
+        assert_eq!(
+            labels.get("openshell.ai/component").map(String::as_str),
+            Some(PEER_GROUP_POLICY_COMPONENT)
+        );
+    }
+
+    // Review round 1 (MR !3, Codex F4): the policy the API server holds must have the wanted spec, whether
+    // this gateway just created it or found it. Metadata the server adds does not count.
+    #[test]
+    fn a_peer_group_policy_matches_on_its_spec_only() {
+        let wanted = peer_group_network_policy("sandboxes", &[6817], (32768, 60999));
+        let mut stored = wanted.clone();
+        stored.metadata.uid = Some("uid".to_string());
+        stored.metadata.resource_version = Some("7".to_string());
+        assert!(peer_group_policy_matches(&stored, &wanted));
+
+        let narrowed = peer_group_network_policy("sandboxes", &[6817], (32768, 40000));
+        assert!(!peer_group_policy_matches(&narrowed, &wanted));
+        let mut no_spec = wanted.clone();
+        no_spec.spec = None;
+        assert!(!peer_group_policy_matches(&no_spec, &wanted));
     }
 
     #[test]

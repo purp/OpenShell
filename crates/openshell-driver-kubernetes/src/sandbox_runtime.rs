@@ -30,6 +30,9 @@ use crate::isolation::{
 };
 
 pub const SANDBOX_SECRET_COMPONENT: &str = "sandbox-bootstrap";
+/// Key of the operator's peer-plane file in a sandbox bootstrap Secret. The
+/// sandbox runtime's bootstrap stage looks for this exact file name.
+pub const PEER_PLANE_KEY: &str = "peer-plane.json";
 pub const SUPERVISOR_SECRET_COMPONENT: &str = "supervisor-bootstrap";
 pub const IMAGE_PULL_SECRET_COMPONENT: &str = "image-pull";
 pub const BOUNDARY_CONFIG_KEY: &str = "boundary.json";
@@ -654,8 +657,25 @@ pub fn sandbox_bootstrap_secret(
     boundary_config: Vec<u8>,
     boundary_certificate: Vec<u8>,
     boundary_private_key: Vec<u8>,
+    peer_plane: Option<Vec<u8>>,
     owner: OwnerReference,
 ) -> Secret {
+    let mut data = BTreeMap::from([
+        (BOUNDARY_CONFIG_KEY.to_string(), ByteString(boundary_config)),
+        (
+            BOUNDARY_CERTIFICATE_KEY.to_string(),
+            ByteString(boundary_certificate),
+        ),
+        (
+            BOUNDARY_PRIVATE_KEY.to_string(),
+            ByteString(boundary_private_key),
+        ),
+    ]);
+    // Only a sandbox that opted in gets the operator's peer-plane file. The
+    // trusted bootstrap init container is the only reader of this Secret.
+    if let Some(peer_plane) = peer_plane {
+        data.insert(PEER_PLANE_KEY.to_string(), ByteString(peer_plane));
+    }
     Secret {
         metadata: ObjectMeta {
             name: Some(names.sandbox_secret.clone()),
@@ -664,17 +684,7 @@ pub fn sandbox_bootstrap_secret(
             labels: Some(common_labels(sandbox_id, SANDBOX_SECRET_COMPONENT)),
             ..Default::default()
         },
-        data: Some(BTreeMap::from([
-            (BOUNDARY_CONFIG_KEY.to_string(), ByteString(boundary_config)),
-            (
-                BOUNDARY_CERTIFICATE_KEY.to_string(),
-                ByteString(boundary_certificate),
-            ),
-            (
-                BOUNDARY_PRIVATE_KEY.to_string(),
-                ByteString(boundary_private_key),
-            ),
-        ])),
+        data: Some(data),
         immutable: Some(true),
         type_: Some("Opaque".to_string()),
         ..Default::default()
@@ -1568,6 +1578,30 @@ mod tests {
         }
     }
 
+    // MARS-6856: the peer-plane file travels in the sandbox's own bootstrap Secret.
+    #[test]
+    fn the_bootstrap_secret_carries_a_peer_plane_file_only_when_given() {
+        let names = SandboxRuntimeNames::new("pair");
+        let secret = |peer_plane| {
+            sandbox_bootstrap_secret(
+                "sandbox",
+                &names,
+                "pair",
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                peer_plane,
+                owner(),
+            )
+        };
+
+        assert_eq!(
+            secret(Some(b"{}".to_vec())).data.unwrap()[PEER_PLANE_KEY].0,
+            b"{}".to_vec()
+        );
+        assert!(!secret(None).data.unwrap().contains_key(PEER_PLANE_KEY));
+    }
+
     #[test]
     fn bootstrap_secrets_are_immutable_and_split_by_trust_domain() {
         let names = SandboxRuntimeNames::new("pair");
@@ -1578,6 +1612,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            None,
             owner(),
         );
         assert_eq!(
