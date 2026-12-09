@@ -217,6 +217,8 @@ struct NotificationQueues {
     active_opens: Arc<AtomicUsize>,
     descriptor_soft_limit: usize,
     decision_timeout: Duration,
+    /// Experimental peer plane (brokered-openshell prototype; not upstream).
+    peer_plane: Option<Arc<crate::peer_plane::PeerPlane>>,
 }
 
 /// Live broker handle retained by the sandbox boundary.
@@ -237,7 +239,12 @@ impl NetworkBroker {
         listener: NotificationListener,
         protected_control_port: Option<u16>,
     ) -> io::Result<Self> {
-        Self::start_with_dns_address(listener, DNS_RELAY_ADDRESS, protected_control_port)
+        // The peer plane may give each runtime its own relay address so that
+        // several runtimes can share one network namespace.
+        let dns_address = crate::peer_plane::installed()
+            .and_then(|plane| plane.dns_relay())
+            .unwrap_or(DNS_RELAY_ADDRESS);
+        Self::start_with_dns_address(listener, dns_address, protected_control_port)
     }
 
     #[cfg(any(test, feature = "perf-harness"))]
@@ -268,6 +275,45 @@ impl NetworkBroker {
         protected_control_port: Option<u16>,
         decision_timeout: Duration,
     ) -> io::Result<Self> {
+        Self::start_with_peer_plane(
+            listener,
+            dns_address,
+            protected_control_port,
+            decision_timeout,
+            crate::peer_plane::installed(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_for_test_with_peer_plane(
+        listener: NotificationListener,
+        peer_plane: crate::peer_plane::PeerPlane,
+        decision_timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::start_with_peer_plane(
+            listener,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            None,
+            decision_timeout,
+            Some(Arc::new(peer_plane)),
+        )
+    }
+
+    fn start_with_peer_plane(
+        listener: NotificationListener,
+        dns_address: SocketAddr,
+        protected_control_port: Option<u16>,
+        decision_timeout: Duration,
+        peer_plane: Option<Arc<crate::peer_plane::PeerPlane>>,
+    ) -> io::Result<Self> {
+        if let Some(plane) = &peer_plane {
+            // Warn level: this is security-relevant evidence and must appear in
+            // the runtime log at the default level.
+            tracing::warn!(
+                "experimental peer plane active (brokered-openshell prototype): {}",
+                plane.summary()
+            );
+        }
         let listener = Arc::new(listener);
         let (pending_tx, pending_rx) = mpsc::channel(OPEN_QUEUE_CAPACITY);
         let (pending_dns_tx, pending_dns_rx) = mpsc::channel(DNS_QUEUE_CAPACITY);
@@ -288,6 +334,7 @@ impl NetworkBroker {
             active_opens,
             descriptor_soft_limit,
             decision_timeout,
+            peer_plane,
         };
         let healthy = Arc::new(AtomicBool::new(true));
         let broker_healthy = healthy.clone();
@@ -734,7 +781,12 @@ fn dispatch_notification(
         return connect_socket(registry, listener, notification, queues);
     }
     if syscall == libc::SYS_bind {
-        return bind_socket(&registry, &listener, notification);
+        return bind_socket(
+            &registry,
+            &listener,
+            notification,
+            queues.peer_plane.as_deref(),
+        );
     }
     if syscall == libc::SYS_listen {
         return listen_socket(&registry, &listener, notification);
@@ -967,6 +1019,7 @@ fn connect_socket(
         identity_resolver,
         decision_timeout,
         protected_control_port,
+        peer_plane,
         ..
     } = queues;
     let notification_started = Instant::now();
@@ -1004,6 +1057,19 @@ fn connect_socket(
     let destination =
         read_socket_addr(notification.tid, notification.args[1], notification.args[2])?;
     reject_protected_control_destination(destination, protected_control_port)?;
+    if let Some(plane) = peer_plane.as_deref()
+        && connect_peer_socket(
+            &registry,
+            &listener,
+            notification,
+            fd,
+            destination,
+            plane,
+            &active_opens,
+        )? == PeerConnect::Handled
+    {
+        return Ok(());
+    }
     let (kind, socket_identity, nonblocking, repeated) = {
         let registry = lock(&registry);
         let entry = registry.resolve(notification.tid, fd)?;
@@ -1407,6 +1473,7 @@ fn bind_socket(
     registry: &Mutex<SocketRegistry>,
     listener: &NotificationListener,
     notification: Notification,
+    peer_plane: Option<&crate::peer_plane::PeerPlane>,
 ) -> io::Result<()> {
     let fd = raw_fd(notification.args[0])?;
     if !socket_address_is_inet(notification.tid, notification.args[1], notification.args[2])? {
@@ -1419,6 +1486,11 @@ fn bind_socket(
         return listener.respond_continue(notification.id);
     }
     let local = read_socket_addr(notification.tid, notification.args[1], notification.args[2])?;
+    if peer_plane.is_some_and(|plane| plane.allows_bind(local))
+        && bind_peer_socket(registry, listener, notification, fd, local)?
+    {
+        return Ok(());
+    }
     if !local.ip().is_loopback() && !local.ip().is_unspecified() {
         return Err(io::Error::from_raw_os_error(libc::EACCES));
     }
@@ -1515,8 +1587,10 @@ fn classify_send(
         };
         (entry.state().clone(), entry.metadata())
     };
-    if matches!(&state, SocketState::Connected { .. })
-        || (metadata.kind == InetKind::Tcp && matches!(&state, SocketState::Local { .. }))
+    if matches!(
+        &state,
+        SocketState::Connected { .. } | SocketState::PeerConnected { .. }
+    ) || (metadata.kind == InetKind::Tcp && matches!(&state, SocketState::Local { .. }))
     {
         return listener.respond_continue(notification.id);
     }
@@ -1891,6 +1965,413 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn error_to_errno(error: &io::Error) -> i32 {
     error.raw_os_error().unwrap_or(libc::EACCES).max(1)
+}
+
+// ---------------------------------------------------------------------------
+// Experimental peer plane (brokered-openshell prototype; not upstream).
+//
+// A TCP socket that binds a peer address, or connects to a peer network on an
+// allowed port, is replaced by a fresh socket with no loopback device binding.
+// The capability-free broker cannot clear the binding on the existing socket,
+// so it builds the replacement, performs the operation itself with the address
+// it already copied from the workload, and installs the result at the same
+// descriptor number. The external kernel fence stays authoritative for peer
+// reach; these checks are a second layer.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerConnect {
+    Handled,
+    NotPeer,
+}
+
+/// Options copied from the confined socket when they differ from a fresh
+/// socket's defaults. Buffer sizes are handled separately.
+const PEER_COPIED_OPTIONS: &[(i32, i32)] = &[
+    (libc::SOL_SOCKET, libc::SO_REUSEADDR),
+    (libc::SOL_SOCKET, libc::SO_REUSEPORT),
+    (libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+    (libc::SOL_SOCKET, libc::SO_LINGER),
+    (libc::SOL_SOCKET, libc::SO_PRIORITY),
+    (libc::SOL_SOCKET, libc::SO_RCVLOWAT),
+    (libc::SOL_SOCKET, libc::SO_RCVTIMEO),
+    (libc::SOL_SOCKET, libc::SO_SNDTIMEO),
+    (libc::IPPROTO_TCP, libc::TCP_NODELAY),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPCNT),
+    (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT),
+];
+const PEER_V6_OPTIONS: &[(i32, i32)] = &[(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)];
+const PEER_BUFFER_OPTIONS: &[(i32, i32)] = &[
+    (libc::SOL_SOCKET, libc::SO_RCVBUF),
+    (libc::SOL_SOCKET, libc::SO_SNDBUF),
+];
+
+fn read_socket_option(fd: RawFd, level: i32, option: i32) -> io::Result<Vec<u8>> {
+    let mut buffer = [0_u8; 32];
+    let mut length = libc::socklen_t::try_from(buffer.len()).map_err(io::Error::other)?;
+    // SAFETY: getsockopt writes at most `length` bytes into live storage.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            option,
+            buffer.as_mut_ptr().cast(),
+            &raw mut length,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let length = usize::try_from(length)
+        .map_err(io::Error::other)?
+        .min(buffer.len());
+    Ok(buffer[..length].to_vec())
+}
+
+fn write_socket_option(fd: RawFd, level: i32, option: i32, value: &[u8]) -> io::Result<()> {
+    let length = libc::socklen_t::try_from(value.len()).map_err(io::Error::other)?;
+    // SAFETY: setsockopt reads `length` bytes from live storage.
+    if unsafe { libc::setsockopt(fd, level, option, value.as_ptr().cast(), length) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Copy socket options the workload changed from their defaults. The kernel
+/// doubles buffer sizes on set and reports the doubled value, so those are
+/// halved; buffers the workload never set keep kernel autotuning. Options the
+/// kernel cannot report are skipped; options it cannot apply fail the call.
+fn copy_peer_options(source: RawFd, target: RawFd, family: InetFamily) -> io::Result<()> {
+    let v6: &[(i32, i32)] = if family == InetFamily::V6 {
+        PEER_V6_OPTIONS
+    } else {
+        &[]
+    };
+    for &(level, option) in PEER_COPIED_OPTIONS.iter().chain(v6) {
+        let Ok(wanted) = read_socket_option(source, level, option) else {
+            continue;
+        };
+        if read_socket_option(target, level, option)? != wanted {
+            write_socket_option(target, level, option, &wanted)?;
+        }
+    }
+    for &(level, option) in PEER_BUFFER_OPTIONS {
+        let wanted = read_socket_option(source, level, option)?;
+        if read_socket_option(target, level, option)? != wanted {
+            let doubled = i32::from_ne_bytes(
+                wanted
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?,
+            );
+            write_socket_option(target, level, option, &(doubled / 2).to_ne_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn socket_is_nonblocking(fd: RawFd) -> io::Result<bool> {
+    // SAFETY: F_GETFL reads the open-file status flags of a live descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & libc::O_NONBLOCK != 0)
+}
+
+/// Whether the workload's descriptor is close-on-exec, read from procfs so a
+/// later `fcntl(F_SETFD)` by the workload is preserved.
+fn workload_descriptor_cloexec(tid: u32, fd: RawFd) -> io::Result<bool> {
+    let text = std::fs::read_to_string(format!("/proc/{tid}/fdinfo/{fd}"))?;
+    let flags = text
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "fdinfo has no flags"))?;
+    let flags = u32::from_str_radix(flags.trim(), 8)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(flags & libc::O_CLOEXEC.unsigned_abs() != 0)
+}
+
+/// Create an unconfined TCP socket that mirrors `source`'s blocking mode and
+/// changed options. The broker's own copy is always close-on-exec.
+fn new_peer_socket(source: RawFd, family: InetFamily) -> io::Result<OwnedFd> {
+    let domain = match family {
+        InetFamily::V4 => libc::AF_INET,
+        InetFamily::V6 => libc::AF_INET6,
+    };
+    let mut kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    if socket_is_nonblocking(source)? {
+        kind |= libc::SOCK_NONBLOCK;
+    }
+    // SAFETY: a validated INET stream socket; success returns one owned descriptor.
+    let raw = unsafe { libc::socket(domain, kind, libc::IPPROTO_TCP) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: socket returned one new descriptor owned here.
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    copy_peer_options(source, socket.as_raw_fd(), family)?;
+    Ok(socket)
+}
+
+fn native_connect(fd: RawFd, destination: SocketAddr) -> io::Result<()> {
+    with_sockaddr(destination, |pointer, length| {
+        // SAFETY: pointer/length describe a live native sockaddr built from
+        // the broker's own copy of the destination.
+        if unsafe { libc::connect(fd, pointer, length) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })
+}
+
+/// Stage `replacement`, re-check that `fd` still names `expected_inode`,
+/// install the replacement at `fd`, and commit it. The old entry is removed;
+/// any remaining workload alias of the old socket keeps its standing loopback
+/// confinement and is no longer brokered.
+#[allow(clippy::too_many_arguments)]
+fn install_peer_socket(
+    registry: &mut SocketRegistry,
+    listener: &NotificationListener,
+    notification: Notification,
+    fd: RawFd,
+    expected_inode: u64,
+    replacement: OwnedFd,
+    metadata: SocketMetadata,
+    state: SocketState,
+) -> io::Result<()> {
+    if registry.is_full() {
+        collect_closed_socket_entries_locked(registry)?;
+    }
+    let close_on_exec = workload_descriptor_cloexec(notification.tid, fd)?;
+    let metadata = SocketMetadata {
+        close_on_exec,
+        ..metadata
+    };
+    let tentative = registry.stage(replacement, metadata)?;
+    if crate::linux::proc_fd::socket_inode(notification.tid, fd)? != expected_inode {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    listener.replace_fd(notification.id, tentative.source_fd(), fd, close_on_exec)?;
+    registry.remove_inode(expected_inode);
+    registry.commit_with_state(tentative, state)?;
+    Ok(())
+}
+
+/// Bind a TCP socket to a peer address. Returns `false` for non-TCP sockets so
+/// the ordinary loopback-only rules apply to them.
+fn bind_peer_socket(
+    registry: &Mutex<SocketRegistry>,
+    listener: &NotificationListener,
+    notification: Notification,
+    fd: RawFd,
+    local: SocketAddr,
+) -> io::Result<bool> {
+    let mut registry = lock(registry);
+    let (inode, metadata, state, source) = {
+        let entry = registry.resolve_mut(notification.tid, fd)?;
+        (
+            entry.identity().inode,
+            entry.metadata(),
+            entry.state().clone(),
+            entry
+                .retained_preconnect()
+                .map(std::os::fd::AsRawFd::as_raw_fd),
+        )
+    };
+    if metadata.kind != InetKind::Tcp {
+        return Ok(false);
+    }
+    match state {
+        SocketState::Created => {}
+        // A notified bind can restart after a signal; report the completed one.
+        SocketState::PeerBound { local: bound } if bound == local => {
+            listener.respond_value(notification.id, 0)?;
+            return Ok(true);
+        }
+        _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+    }
+    let source = source?;
+    let nonblocking = socket_is_nonblocking(source)?;
+    let replacement = new_peer_socket(source, metadata.family)?;
+    bind_exact(replacement.as_raw_fd(), local)?;
+    listener.validate_id(notification.id)?;
+    install_peer_socket(
+        &mut registry,
+        listener,
+        notification,
+        fd,
+        inode,
+        replacement,
+        SocketMetadata {
+            nonblocking,
+            ..metadata
+        },
+        SocketState::PeerBound { local },
+    )?;
+    drop(registry);
+    listener.respond_value(notification.id, 0)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_peer_connect(
+    registry: &mut SocketRegistry,
+    listener: &NotificationListener,
+    notification: Notification,
+    fd: RawFd,
+    inode: u64,
+    socket: OwnedFd,
+    metadata: SocketMetadata,
+    destination: SocketAddr,
+    in_place: bool,
+) -> io::Result<()> {
+    if in_place {
+        let entry = registry.resolve_mut(notification.tid, fd)?;
+        if entry.identity().inode != inode {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        entry.set_state(SocketState::PeerConnected { peer: destination });
+        entry.release_preconnect();
+        drop(socket);
+        return Ok(());
+    }
+    install_peer_socket(
+        registry,
+        listener,
+        notification,
+        fd,
+        inode,
+        socket,
+        metadata,
+        SocketState::PeerConnected { peer: destination },
+    )
+}
+
+/// Connect a TCP socket to a peer. A socket already bound to a peer address is
+/// connected in place; a fresh socket is replaced. Anything else falls through
+/// to ordinary mediation.
+fn connect_peer_socket(
+    registry: &Arc<Mutex<SocketRegistry>>,
+    listener: &Arc<NotificationListener>,
+    notification: Notification,
+    fd: RawFd,
+    destination: SocketAddr,
+    plane: &crate::peer_plane::PeerPlane,
+    active_opens: &Arc<AtomicUsize>,
+) -> io::Result<PeerConnect> {
+    let mut guard = lock(registry);
+    let (inode, metadata, state, source) = {
+        let entry = guard.resolve_mut(notification.tid, fd)?;
+        (
+            entry.identity().inode,
+            entry.metadata(),
+            entry.state().clone(),
+            entry
+                .retained_preconnect()
+                .ok()
+                .map(std::os::fd::AsRawFd::as_raw_fd),
+        )
+    };
+    if metadata.kind != InetKind::Tcp {
+        return Ok(PeerConnect::NotPeer);
+    }
+    let in_place = match state {
+        SocketState::PeerConnected { .. } => {
+            return Err(io::Error::from_raw_os_error(libc::EISCONN));
+        }
+        SocketState::PeerBound { .. } => true,
+        SocketState::Created => false,
+        _ => return Ok(PeerConnect::NotPeer),
+    };
+    if !plane.allows_connect(destination) {
+        // An unconfined peer socket may only ever reach the peer plane.
+        return if in_place {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        } else {
+            Ok(PeerConnect::NotPeer)
+        };
+    }
+    let source = source.ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+    let nonblocking = socket_is_nonblocking(source)?;
+    let socket = if in_place {
+        // SAFETY: the duplicate shares the workload's open-file description.
+        let raw = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fcntl returned one new descriptor owned here.
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    } else {
+        new_peer_socket(source, metadata.family)?
+    };
+    let metadata = SocketMetadata {
+        nonblocking,
+        ..metadata
+    };
+    if nonblocking {
+        let errno = match native_connect(socket.as_raw_fd(), destination) {
+            Ok(()) => 0,
+            Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => libc::EINPROGRESS,
+            Err(error) => return Err(error),
+        };
+        listener.validate_id(notification.id)?;
+        complete_peer_connect(
+            &mut guard,
+            listener,
+            notification,
+            fd,
+            inode,
+            socket,
+            metadata,
+            destination,
+            in_place,
+        )?;
+        drop(guard);
+        if errno == 0 {
+            listener.respond_value(notification.id, 0)?;
+        } else {
+            listener.respond_errno(notification.id, errno)?;
+        }
+        return Ok(PeerConnect::Handled);
+    }
+    drop(guard);
+    // A blocking connect waits on a bounded worker so a slow peer cannot stall
+    // mediation of unrelated syscalls.
+    let slot = acquire_pending_open_slot(active_opens)?;
+    let registry = Arc::clone(registry);
+    let worker_listener = Arc::clone(listener);
+    std::thread::Builder::new()
+        .name("openshell-peer-connect".to_string())
+        .spawn(move || {
+            let _slot = slot;
+            let result = native_connect(socket.as_raw_fd(), destination).and_then(|()| {
+                let mut guard = lock(&registry);
+                worker_listener.validate_id(notification.id)?;
+                complete_peer_connect(
+                    &mut guard,
+                    &worker_listener,
+                    notification,
+                    fd,
+                    inode,
+                    socket,
+                    metadata,
+                    destination,
+                    in_place,
+                )
+            });
+            let _ = match result {
+                Ok(()) => worker_listener.respond_value(notification.id, 0),
+                Err(error) => {
+                    worker_listener.respond_errno(notification.id, error_to_errno(&error))
+                }
+            };
+        })
+        .map_err(|error| io::Error::other(format!("start peer-connect worker: {error}")))?;
+    Ok(PeerConnect::Handled)
 }
 
 #[cfg(test)]
@@ -4476,5 +4957,273 @@ mod tests {
         target.wait().expect("reap target");
         let result = mediated(move || affinity_errno(target_tgid));
         assert_eq!(result, Some(libc::ESRCH));
+    }
+
+    // --- Experimental peer plane (brokered-openshell prototype) ---
+
+    /// This namespace's routable IPv4 address, if any. Uses a route lookup so
+    /// addresses assigned to `lo` are never chosen.
+    fn routable_ipv4() -> Option<Ipv4Addr> {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+        match probe.local_addr().ok()?.ip() {
+            IpAddr::V4(address) if !address.is_loopback() => Some(address),
+            _ => None,
+        }
+    }
+
+    /// Device binding, connected peer, `SO_REUSEADDR`, `TCP_NODELAY`, close-on-exec.
+    type PeerConnectObservation = (Option<Vec<u8>>, SocketAddr, bool, bool, bool);
+    /// TCP bind errno, UDP bind errno, loopback listener device binding.
+    type BindObservation = (Option<i32>, Option<i32>, Option<Vec<u8>>);
+
+    fn peer_plane_for(local: Ipv4Addr, ports: (u16, u16)) -> crate::peer_plane::PeerPlane {
+        crate::peer_plane::PeerPlane::from_bytes(
+            format!(
+                r#"{{"version":1,"local_addresses":["{local}"],"peer_networks":["{local}/32"],
+                    "port_range":{{"start":{},"end":{}}}}}"#,
+                ports.0, ports.1
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn peer_broker(
+        local: Ipv4Addr,
+        ports: (u16, u16),
+    ) -> (
+        crate::linux::workload_launcher::WorkloadLauncher,
+        NetworkBroker,
+    ) {
+        let (launcher, listener) =
+            crate::linux::workload_launcher::start().expect("start workload launcher");
+        let broker = NetworkBroker::start_for_test_with_peer_plane(
+            listener,
+            peer_plane_for(local, ports),
+            Duration::from_millis(200),
+        )
+        .expect("start peer broker");
+        (launcher, broker)
+    }
+
+    #[test]
+    fn peer_listener_is_unconfined_and_accepts_peers() {
+        let Some(local) = routable_ipv4() else {
+            eprintln!("skipping: no routable IPv4 address");
+            return;
+        };
+        let (launcher, _broker) = peer_broker(local, (1024, 65535));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let workload = std::thread::spawn(move || {
+            launcher
+                .execute(move || -> io::Result<(Option<Vec<u8>>, Vec<u8>)> {
+                    let listener = TcpListener::bind((local, 0))?;
+                    let device = socket_confinement::bound_device(&listener)?;
+                    ready_tx
+                        .send(listener.local_addr()?)
+                        .map_err(|_| io::Error::other("test client disappeared"))?;
+                    let (mut stream, _) = listener.accept()?;
+                    let mut payload = vec![0_u8; 4];
+                    stream.read_exact(&mut payload)?;
+                    Ok((device, payload))
+                })
+                .expect("launcher result")
+        });
+        let address = ready_rx.recv().expect("listener address");
+        assert_eq!(address.ip(), IpAddr::V4(local));
+        let mut client = TcpStream::connect(address).expect("peer reaches listener");
+        client.write_all(b"peer").unwrap();
+        let (device, payload) = workload.join().unwrap().expect("workload listener");
+        assert_eq!(device, None, "peer listener must not be tied to loopback");
+        assert_eq!(payload, b"peer");
+    }
+
+    #[test]
+    fn peer_connect_is_native_and_preserves_options() {
+        let Some(local) = routable_ipv4() else {
+            eprintln!("skipping: no routable IPv4 address");
+            return;
+        };
+        let peer = TcpListener::bind((local, 0)).unwrap();
+        let address = peer.local_addr().unwrap();
+        let (launcher, _broker) = peer_broker(local, (1024, 65535));
+        let workload = std::thread::spawn(move || {
+            launcher
+                .execute(move || -> io::Result<PeerConnectObservation> {
+                    let socket =
+                        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+                    socket.set_reuse_address(true)?;
+                    socket.set_tcp_nodelay(true)?;
+                    socket.connect(&address.into())?;
+                    let device = socket_confinement::bound_device(&socket)?;
+                    let connected = socket
+                        .peer_addr()?
+                        .as_socket()
+                        .ok_or_else(|| io::Error::other("not INET"))?;
+                    // SAFETY: F_GETFD reads the descriptor flags of a live socket.
+                    let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
+                    let cloexec = flags >= 0 && flags & libc::FD_CLOEXEC != 0;
+                    let mut stream: TcpStream = socket.into();
+                    stream.write_all(b"peer")?;
+                    let reuse = socket2::SockRef::from(&stream).reuse_address()?;
+                    Ok((device, connected, reuse, stream.nodelay()?, cloexec))
+                })
+                .expect("launcher result")
+        });
+        let (mut accepted, from) = peer.accept().unwrap();
+        let mut payload = [0_u8; 4];
+        accepted.read_exact(&mut payload).unwrap();
+        let (device, connected, reuse, nodelay, cloexec) =
+            workload.join().unwrap().expect("workload connect");
+        assert_eq!(device, None, "peer socket must not be tied to loopback");
+        assert_eq!(connected, address);
+        assert_eq!(
+            from.ip(),
+            IpAddr::V4(local),
+            "connection must not be relayed"
+        );
+        assert_eq!(&payload, b"peer");
+        assert!(reuse, "SO_REUSEADDR must survive replacement");
+        assert!(nodelay, "TCP_NODELAY must survive replacement");
+        assert!(cloexec, "close-on-exec must survive replacement");
+    }
+
+    #[test]
+    fn nonblocking_peer_connect_reports_in_progress_then_completes() {
+        let Some(local) = routable_ipv4() else {
+            eprintln!("skipping: no routable IPv4 address");
+            return;
+        };
+        let peer = TcpListener::bind((local, 0)).unwrap();
+        let address = peer.local_addr().unwrap();
+        let (launcher, _broker) = peer_broker(local, (1024, 65535));
+        let outcome = launcher
+            .execute(
+                move || -> io::Result<(Option<i32>, Option<Vec<u8>>, bool)> {
+                    let socket =
+                        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+                    socket.set_nonblocking(true)?;
+                    let first = socket
+                        .connect(&address.into())
+                        .err()
+                        .and_then(|e| e.raw_os_error());
+                    let mut poll = libc::pollfd {
+                        fd: socket.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: poll points to one live pollfd.
+                    if unsafe { libc::poll(&raw mut poll, 1, 2_000) } != 1 {
+                        return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                    }
+                    let device = socket_confinement::bound_device(&socket)?;
+                    Ok((first, device, socket.take_error()?.is_none()))
+                },
+            )
+            .expect("launcher result")
+            .expect("nonblocking connect");
+        let _accepted = peer.accept().unwrap();
+        let (first, device, completed) = outcome;
+        assert!(
+            first.is_none() || first == Some(libc::EINPROGRESS),
+            "unexpected first connect result {first:?}"
+        );
+        assert_eq!(device, None);
+        assert!(completed);
+    }
+
+    #[test]
+    fn non_peer_destinations_stay_mediated() {
+        let Some(local) = routable_ipv4() else {
+            eprintln!("skipping: no routable IPv4 address");
+            return;
+        };
+        let peer = TcpListener::bind((local, 0)).unwrap();
+        let address = peer.local_addr().unwrap();
+        // The listener's port lies outside a one-port peer range.
+        let other = if address.port() == 40_000 {
+            40_001
+        } else {
+            40_000
+        };
+        let (launcher, _broker) = peer_broker(local, (other, other));
+        let error = launcher
+            .execute(move || TcpStream::connect(address))
+            .expect("launcher result")
+            .expect_err("non-peer connect must wait for a supervisor decision");
+        assert_eq!(error.raw_os_error(), Some(libc::ETIMEDOUT));
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.accept().expect_err("nothing reached the peer").kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn peer_bound_socket_cannot_leave_the_peer_plane() {
+        let Some(local) = routable_ipv4() else {
+            eprintln!("skipping: no routable IPv4 address");
+            return;
+        };
+        let loopback = TcpListener::bind("127.0.0.1:0").unwrap();
+        let loopback_address = loopback.local_addr().unwrap();
+        let (launcher, _broker) = peer_broker(local, (1024, 65535));
+        let errno = launcher
+            .execute(move || -> io::Result<Option<i32>> {
+                let socket =
+                    socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+                socket.bind(&SocketAddr::new(IpAddr::V4(local), 0).into())?;
+                Ok(socket
+                    .connect(&loopback_address.into())
+                    .err()
+                    .and_then(|error| error.raw_os_error()))
+            })
+            .expect("launcher result")
+            .expect("workload");
+        assert_eq!(errno, Some(libc::EACCES));
+    }
+
+    #[test]
+    fn binds_outside_the_peer_plane_keep_existing_rules() {
+        let Some(local) = routable_ipv4() else {
+            eprintln!("skipping: no routable IPv4 address");
+            return;
+        };
+        // The plane names a different local address.
+        let (launcher, _broker) = peer_broker(Ipv4Addr::new(192, 0, 2, 10), (1024, 65535));
+        let (tcp, udp, confined) = launcher
+            .execute(move || -> io::Result<BindObservation> {
+                let tcp = TcpListener::bind((local, 0))
+                    .err()
+                    .and_then(|e| e.raw_os_error());
+                let udp = UdpSocket::bind((local, 0))
+                    .err()
+                    .and_then(|e| e.raw_os_error());
+                let loopback = TcpListener::bind("127.0.0.1:0")?;
+                Ok((tcp, udp, socket_confinement::bound_device(&loopback)?))
+            })
+            .expect("launcher result")
+            .expect("workload");
+        assert_eq!(tcp, Some(libc::EACCES));
+        assert_eq!(udp, Some(libc::EACCES));
+        assert_eq!(confined.as_deref(), Some(&b"lo"[..]));
+    }
+
+    #[test]
+    fn udp_on_a_peer_address_is_not_a_peer_socket() {
+        let Some(local) = routable_ipv4() else {
+            eprintln!("skipping: no routable IPv4 address");
+            return;
+        };
+        let (launcher, _broker) = peer_broker(local, (1024, 65535));
+        let errno = launcher
+            .execute(move || {
+                UdpSocket::bind((local, 0))
+                    .err()
+                    .and_then(|e| e.raw_os_error())
+            })
+            .expect("launcher result");
+        assert_eq!(errno, Some(libc::EACCES));
     }
 }

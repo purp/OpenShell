@@ -39,6 +39,7 @@ const SECCOMP_DATA_ARGS_OFFSET: u32 = 16;
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
+const SECCOMP_ADDFD_FLAG_SETFD: u32 = 1;
 const SECCOMP_ADDFD_FLAG_SEND: u32 = 1 << 1;
 const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
 
@@ -317,6 +318,50 @@ impl NotificationListener {
         )
         .and_then(|fd| {
             RawFd::try_from(fd).map_err(|_| io::Error::other("injected FD does not fit RawFd"))
+        })
+    }
+}
+
+impl NotificationListener {
+    /// Install `source` at exactly `target` in the notifying task's descriptor
+    /// table, replacing whatever `target` named (like `dup3`). The notifying
+    /// syscall stays pending; the caller completes it separately.
+    ///
+    /// Used only by the experimental peer plane to swap a loopback-confined
+    /// socket for an unconfined peer socket. The kernel offers no
+    /// compare-and-swap on descriptors: callers re-check the target's socket
+    /// inode immediately before this call, and a sibling thread that reuses the
+    /// number in between can only confuse its own descriptor table.
+    pub fn replace_fd(
+        &self,
+        notification_id: u64,
+        source: RawFd,
+        target: RawFd,
+        close_on_exec: bool,
+    ) -> io::Result<RawFd> {
+        self.validate_id(notification_id)?;
+        let srcfd = u32::try_from(source)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source FD is negative"))?;
+        let newfd = u32::try_from(target)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target FD is negative"))?;
+        let mut addfd = RawAddFd {
+            id: notification_id,
+            flags: SECCOMP_ADDFD_FLAG_SETFD,
+            srcfd,
+            newfd,
+            newfd_flags: if close_on_exec {
+                u32::try_from(libc::O_CLOEXEC).map_err(io::Error::other)?
+            } else {
+                0
+            },
+        };
+        ioctl_ptr(
+            self.fd.as_raw_fd(),
+            SECCOMP_IOCTL_NOTIF_ADDFD,
+            std::ptr::addr_of_mut!(addfd).cast(),
+        )
+        .and_then(|fd| {
+            RawFd::try_from(fd).map_err(|_| io::Error::other("replaced FD does not fit RawFd"))
         })
     }
 }
