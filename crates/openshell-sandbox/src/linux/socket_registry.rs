@@ -75,6 +75,11 @@ pub enum SocketState {
     Listening { local: SocketAddr },
     /// A committed relay failed after connection.
     Failed { errno: i32 },
+    /// Experimental peer plane: an unconfined socket bound to a peer address.
+    PeerBound { local: SocketAddr },
+    /// Experimental peer plane: an unconfined socket connected natively to a
+    /// peer. The kernel performs every later operation.
+    PeerConnected { peer: SocketAddr },
 }
 
 /// One committed registry entry.
@@ -273,7 +278,10 @@ impl SocketRegistry {
             ));
         }
         let identity = tentative.identity;
-        let retain_source = matches!(state, SocketState::Created | SocketState::Bound { .. });
+        let retain_source = matches!(
+            state,
+            SocketState::Created | SocketState::Bound { .. } | SocketState::PeerBound { .. }
+        );
         self.entries.insert(
             identity.inode,
             SocketEntry {

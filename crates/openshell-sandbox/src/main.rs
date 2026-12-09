@@ -62,6 +62,44 @@ struct BoundaryArgs {
     /// Log level (trace, debug, info, warn, error).
     #[arg(long, default_value = "warn", env = openshell_core::sandbox_env::LOG_LEVEL)]
     log_level: String,
+
+    /// Experimental peer-plane file for scheduler-launched training
+    /// (brokered-openshell prototype; not an upstream `OpenShell` option).
+    #[arg(long)]
+    peer_plane_config: Option<std::path::PathBuf>,
+}
+
+/// Load, validate and install the experimental peer plane before the broker
+/// starts. Fails closed: an unsafe file or an ephemeral port range outside the
+/// peer range refuses startup instead of running without peer traffic.
+#[cfg(target_os = "linux")]
+fn install_peer_plane(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path).into_diagnostic()?;
+    if !metadata.is_file() || metadata.mode() & 0o022 != 0 {
+        return Err(miette::miette!(
+            "peer plane config must be a regular file that group and others cannot write: {}",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path).into_diagnostic()?;
+    let plane = openshell_sandbox::peer_plane::PeerPlane::from_bytes(&bytes)
+        .map_err(|error| miette::miette!(error))?;
+    let range =
+        std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").into_diagnostic()?;
+    let (low, high) = openshell_sandbox::peer_plane::parse_local_port_range(&range)
+        .map_err(|error| miette::miette!(error))?;
+    if !plane.covers_ephemeral_range(low, high) {
+        return Err(miette::miette!(
+            "ip_local_port_range {low}-{high} is not inside the peer port range; peers could not reach kernel-chosen listener ports"
+        ));
+    }
+    openshell_sandbox::peer_plane::install(plane).map_err(|error| miette::miette!(error))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_peer_plane(_path: &Path) -> Result<()> {
+    Err(miette::miette!("the peer plane requires Linux"))
 }
 
 /// Run the active Phase 0 probe inside the exact workload runtime profile.
@@ -239,8 +277,9 @@ fn probe_dns_relay_bind() -> Result<()> {
             "DNS relay requires net.ipv4.ip_unprivileged_port_start=0, got {unprivileged_port_start}"
         ));
     }
-    let tcp = TcpListener::bind("127.0.0.53:53").into_diagnostic()?;
-    let udp = UdpSocket::bind("127.0.0.53:53").into_diagnostic()?;
+    let relay = openshell_sandbox::peer_plane::effective_dns_relay();
+    let tcp = TcpListener::bind(relay).into_diagnostic()?;
+    let udp = UdpSocket::bind(relay).into_diagnostic()?;
     drop((tcp, udp));
     Ok(())
 }
@@ -380,9 +419,7 @@ fn probe_socket_virtualization() -> Result<()> {
             stream.write_all(b"pong")
         })
         .into_diagnostic()?;
-    let dns_relay_addr = "127.0.0.53:53"
-        .parse::<SocketAddr>()
-        .expect("fixed DNS relay address is valid");
+    let dns_relay_addr = openshell_sandbox::peer_plane::effective_dns_relay();
     let dns_relay = UdpSocket::bind(dns_relay_addr)
         .into_diagnostic()
         .wrap_err("bind socket probe DNS relay")?;
@@ -466,6 +503,7 @@ fn probe_socket_virtualization() -> Result<()> {
                 .arg(CAPABILITY_SOCKET_CHILD_SUBCOMMAND)
                 .arg(original_peer.to_string())
                 .arg(sandbox_tgid.to_string())
+                .arg(dns_relay_addr.to_string())
                 .env_clear()
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -928,10 +966,21 @@ fn run_capability_socket_child(args: &[String]) -> Result<()> {
     use std::net::SocketAddr;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
-    let [expected_peer, sandbox_tgid] = args else {
-        return Err(miette::miette!(
-            "usage: {CAPABILITY_SOCKET_CHILD_SUBCOMMAND} <IPv4:PORT> <SANDBOX_TGID>"
-        ));
+    let (expected_peer, sandbox_tgid, relay) = match args {
+        [expected_peer, sandbox_tgid] => (expected_peer, sandbox_tgid, None),
+        [expected_peer, sandbox_tgid, relay] => (expected_peer, sandbox_tgid, Some(relay)),
+        _ => {
+            return Err(miette::miette!(
+                "usage: {CAPABILITY_SOCKET_CHILD_SUBCOMMAND} <IPv4:PORT> <SANDBOX_TGID> [DNS_RELAY]"
+            ));
+        }
+    };
+    let relay = match relay {
+        Some(relay) => relay
+            .parse::<SocketAddr>()
+            .into_diagnostic()
+            .map_err(|error| miette::miette!("parse DNS relay: {error}"))?,
+        None => openshell_sandbox::peer_plane::DEFAULT_DNS_RELAY,
     };
     let expected_peer = expected_peer
         .parse::<SocketAddr>()
@@ -1044,8 +1093,8 @@ fn run_capability_socket_child(args: &[String]) -> Result<()> {
     if &response != b"pong" {
         return Err(miette::miette!("socket probe response mismatch"));
     }
-    probe_dns_socket_round_trip()?;
-    probe_tcp_dns_socket_round_trip()?;
+    probe_dns_socket_round_trip(relay)?;
+    probe_tcp_dns_socket_round_trip(relay)?;
     probe_tcp_denial()?;
     probe_child_self_protection(sandbox_tgid, alias.as_raw_fd())?;
     Ok(())
@@ -1060,15 +1109,11 @@ fn run_capability_socket_child(_args: &[String]) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn probe_dns_socket_round_trip() -> Result<()> {
-    use std::net::SocketAddr;
+fn probe_dns_socket_round_trip(relay: std::net::SocketAddr) -> Result<()> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
     const DNS_QUERY: &[u8] =
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05probe\x09openshell\x04test\x00\x00\x01\x00\x01";
-    let relay = "127.0.0.53:53"
-        .parse::<SocketAddr>()
-        .expect("fixed DNS relay address is valid");
     let (sockaddr, sockaddr_length) = encode_probe_sockaddr(relay)?;
     // SAFETY: the syscall is intercepted and completed with a DNS-only
     // registered socket descriptor.
@@ -1136,7 +1181,7 @@ fn probe_dns_socket_round_trip() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_tcp_dns_socket_round_trip() -> Result<()> {
+fn probe_tcp_dns_socket_round_trip(relay: std::net::SocketAddr) -> Result<()> {
     use std::io::{Read as _, Write as _};
 
     const DNS_QUERY: &[u8] =
@@ -1145,7 +1190,7 @@ fn probe_tcp_dns_socket_round_trip() -> Result<()> {
         clippy::disallowed_methods,
         reason = "the probe checks that setsockopt succeeds through the mediated path"
     )]
-    let mut stream = std::net::TcpStream::connect("127.0.0.53:53").into_diagnostic()?;
+    let mut stream = std::net::TcpStream::connect(relay).into_diagnostic()?;
     stream.set_nodelay(true).into_diagnostic()?;
     stream
         .write_all(
@@ -1853,6 +1898,9 @@ fn main() -> Result<()> {
     }
 
     let args = BoundaryArgs::parse();
+    if let Some(path) = &args.peer_plane_config {
+        install_peer_plane(path)?;
+    }
     run_boundary(&args.bootstrap, &args.log_level)
 }
 
