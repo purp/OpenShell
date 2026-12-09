@@ -164,6 +164,18 @@ pub(crate) fn scheduler_mode() -> bool {
     INHERITED.lock().is_ok_and(|slot| slot.is_some())
 }
 
+/// Put a test's own child process in scheduler mode, as a runtime that
+/// adopted its launch inputs by descriptor is. The mode is process-wide and
+/// is never left, so the process must be one that runs a single test.
+#[cfg(test)]
+pub(crate) fn enter_scheduler_mode_for_test() {
+    *INHERITED.lock().expect("launch descriptor state") = Some(Inherited {
+        tls: None,
+        listener: None,
+        signals: None,
+    });
+}
+
 /// The launcher's end of the bootstrap channel, over which it relays the
 /// scheduler's signals one byte each (scheduler signal mode), or `None` when
 /// the runtime was started with path inputs. Taken once.

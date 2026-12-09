@@ -953,6 +953,158 @@ impl MainSession {
         }
     }
 
+    /// Scheduler mode (brokered-openshell prototype): relay the launcher's
+    /// standard input, which is the Slurm task's, to the canonical process,
+    /// as the container log relays its output the other way. The end of that
+    /// input closes the process's stdin, so a command that reads to the end
+    /// of its input ends as it does under plain Slurm. Outside scheduler
+    /// mode nothing starts and `source` is never read: stdin stays with an
+    /// attached client.
+    ///
+    /// A dedicated thread, like the container log's forwarders: a read of a
+    /// descriptor that may stay open and silent for the whole task must not
+    /// hold a runtime worker or delay shutdown.
+    ///
+    /// The relay does not take the single-owner input lease. The supervisor's
+    /// attachment takes that lease whenever it connects and fails without it,
+    /// so a client attached through the gateway can still write to the same
+    /// stdin.
+    ///
+    /// A read that fails for good is not the end of the input. The process's
+    /// stdin is a pipe, which can only end, so the process cannot be shown
+    /// the error: the relay logs it with the number of bytes relayed so far,
+    /// calls `fail_workload`, and only then closes the process's stdin. A
+    /// relay whose thread cannot start is the same failure, before the
+    /// first byte.
+    ///
+    /// Returns where the relay stands, for [`launcher_input_failed`]. A read
+    /// counts as in progress from before it starts until its result is
+    /// recorded, in one step, so the exit path can wait for a read that may
+    /// have failed already. So does the time before the relay's first look
+    /// at its source. A later wait for the source to become readable does
+    /// not.
+    pub(crate) fn relay_launcher_input(
+        self: &Arc<Self>,
+        scheduler_mode: bool,
+        source: impl LauncherSource,
+        fail_workload: impl FnOnce() + Clone + Send + 'static,
+    ) -> watch::Receiver<LauncherInput> {
+        let thread = std::thread::Builder::new();
+        self.relay_launcher_input_on(thread, scheduler_mode, source, fail_workload)
+    }
+
+    /// [`Self::relay_launcher_input`], on a thread that
+    /// `relay_thread_builder` starts.
+    fn relay_launcher_input_on(
+        self: &Arc<Self>,
+        relay_thread_builder: std::thread::Builder,
+        scheduler_mode: bool,
+        mut source: impl LauncherSource,
+        fail_workload: impl FnOnce() + Clone + Send + 'static,
+    ) -> watch::Receiver<LauncherInput> {
+        if !scheduler_mode {
+            return watch::channel(LauncherInput::Quiet).1;
+        }
+        let (verdict, relay) = watch::channel(LauncherInput::Reading);
+        let input = self.input.sender.clone();
+        let session = Arc::downgrade(self);
+        let fail_unstarted = fail_workload.clone();
+        let unstarted = verdict.clone();
+        let spawned = relay_thread_builder
+            .name("task-stdin".to_string())
+            .spawn(move || {
+                // Nobody is left to relay to: the queue's reader has gone
+                // (the process closed its stdin), or the session is
+                // finished (the process exited) or gone.
+                let over = || {
+                    input.is_closed() || session.upgrade().is_none_or(|session| session.finished())
+                };
+                let mut buffer = [0_u8; LAUNCHER_INPUT_CHUNK];
+                let mut relayed = 0_usize;
+                let mut looked = false;
+                loop {
+                    // The first look does not wait.
+                    let readable = source.wait_until_readable(looked);
+                    looked = true;
+                    if !readable {
+                        verdict.send_replace(LauncherInput::Quiet);
+                        if over() {
+                            return;
+                        }
+                        continue;
+                    }
+                    verdict.send_replace(LauncherInput::Reading);
+                    let read = source.read_input(&mut buffer);
+                    verdict.send_replace(match &read {
+                        Err(error) if !tried_again(error) => LauncherInput::Failed,
+                        _ => LauncherInput::Quiet,
+                    });
+                    match read {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            // Waits while the process is not reading; fails
+                            // once it has closed its stdin or exited.
+                            if input
+                                .blocking_send(MainInput::Data(buffer[..read].to_vec()))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            relayed = relayed.saturating_add(read);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error) if tried_again(&error) => {
+                            // Slurm gives a task a blocking stdin; a
+                            // nonblocking one is polled rather than closed.
+                            if over() {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(error) => {
+                            // Before the close below, so that the process is
+                            // failed before it can read an end of input.
+                            tracing::error!(
+                                kind = ?error.kind(),
+                                %error,
+                                relayed_bytes = relayed,
+                                "Task stdin relay: reading the launcher's standard input failed; \
+                                 the workload's input is incomplete and the workload is ended"
+                            );
+                            fail_workload();
+                            break;
+                        }
+                    }
+                }
+                if let Some(session) = session.upgrade() {
+                    session.input_closed.store(true, Ordering::Release);
+                }
+                let _ = input.blocking_send(MainInput::Close);
+            });
+        if let Err(error) = spawned {
+            // None of the input will arrive, and without the relay nothing
+            // would close the process's stdin.
+            tracing::error!(
+                %error,
+                "Task stdin relay: the relay's thread did not start; \
+                 the workload's input is incomplete and the workload is ended"
+            );
+            unstarted.send_replace(LauncherInput::Failed);
+            fail_unstarted();
+            self.input_closed.store(true, Ordering::Release);
+            let _ = self.input.sender.try_send(MainInput::Close);
+        }
+        relay
+    }
+
+    /// Scheduler mode: the workload was started with a standard input of its
+    /// own that cannot be read ([`LauncherStdin::unreadable`]). Nothing is
+    /// relayed to it and no client can write to it: the input is closed.
+    pub(crate) fn close_unrelayed_input(&self) {
+        self.input_closed.store(true, Ordering::Release);
+        let _ = self.input.sender.try_send(MainInput::Close);
+    }
+
     pub(crate) fn acquire_input(&self) -> Result<(u64, MainInputSender), &'static str> {
         if self.input_closed.load(Ordering::Acquire) {
             return Err("canonical process stdin closed");
@@ -1061,6 +1213,150 @@ impl MainSession {
     #[must_use]
     pub fn finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
+    }
+}
+
+/// Where the relay of the launcher's standard input stands
+/// ([`MainSession::relay_launcher_input`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LauncherInput {
+    /// No read is in progress and none has failed.
+    Quiet,
+    /// A read is in progress and may have failed already, or the relay has
+    /// not looked at its source yet.
+    Reading,
+    /// A read failed for good, or the relay did not start.
+    Failed,
+}
+
+/// Whether the relay has failed: the exit path asks once the workload has
+/// ended, before it publishes a success. While a read is in progress the
+/// answer waits for that read's result, for `bound` at most; a relay that
+/// does not answer in that time is taken not to have failed.
+pub(crate) async fn launcher_input_failed(
+    relay: &mut watch::Receiver<LauncherInput>,
+    bound: std::time::Duration,
+) -> bool {
+    let settled = relay.wait_for(|state| *state != LauncherInput::Reading);
+    matches!(
+        tokio::time::timeout(bound, settled).await,
+        Ok(Ok(state)) if *state == LauncherInput::Failed
+    )
+}
+
+/// A read error that is tried again rather than taken for a failure.
+fn tried_again(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+    )
+}
+
+/// What the relay reads from: any reader, or a source that can wait for its
+/// next read apart from making it.
+pub(crate) trait LauncherSource: Send + 'static {
+    /// Say whether [`Self::read_input`] has something to return at once
+    /// (data, the end or an error), after waiting a while for it if `wait`.
+    /// No read is in progress during this wait, so a silent source does not
+    /// hold back the workload's exit. A plain reader cannot wait apart from
+    /// reading.
+    fn wait_until_readable(&mut self, _wait: bool) -> bool {
+        true
+    }
+
+    fn read_input(&mut self, buffer: &mut [u8]) -> std::io::Result<usize>;
+}
+
+impl<R: Read + Send + 'static> LauncherSource for R {
+    fn read_input(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        Read::read(self, buffer)
+    }
+}
+
+/// A pause after a failed read of [`LauncherStdin`], for a test of the exit
+/// path: the relay's thread held up before it records the failure.
+#[cfg(test)]
+pub(crate) static FAILED_READ_PAUSE_MILLIS: AtomicU64 = AtomicU64::new(0);
+
+/// The most that one read of the launcher's input takes.
+const LAUNCHER_INPUT_CHUNK: usize = 4096;
+
+/// This process's standard input, read as the descriptor it is.
+/// `std::io::stdin()` will not do: it reads a descriptor that is not open
+/// for reading as an empty input.
+#[derive(Default)]
+pub(crate) struct LauncherStdin {
+    /// What [`Self::look`] read, until the relay takes it as its first read.
+    looked: Option<std::io::Result<Vec<u8>>>,
+}
+
+impl LauncherStdin {
+    /// One look that does not wait, before the workload starts: nothing to
+    /// read yet, or what one read returned (bytes, the end or an error).
+    pub(crate) fn look() -> Self {
+        let mut stdin = Self::default();
+        if stdin.wait_until_readable(false) {
+            let mut chunk = vec![0_u8; LAUNCHER_INPUT_CHUNK];
+            stdin.looked = match stdin.read_input(&mut chunk) {
+                Ok(read) => {
+                    chunk.truncate(read);
+                    Some(Ok(chunk))
+                }
+                Err(error) if tried_again(&error) => None,
+                Err(error) => Some(Err(error)),
+            };
+        }
+        stdin
+    }
+
+    /// The error of that look, if the descriptor could not be read even
+    /// then.
+    pub(crate) fn unreadable(&self) -> Option<&std::io::Error> {
+        self.looked.as_ref()?.as_ref().err()
+    }
+}
+
+impl LauncherSource for LauncherStdin {
+    fn wait_until_readable(&mut self, wait: bool) -> bool {
+        use std::os::fd::AsFd as _;
+
+        if self.looked.is_some() {
+            return true;
+        }
+        let stdin = std::io::stdin();
+        // A descriptor that is not open for reading never becomes readable:
+        // its read fails at once.
+        if fcntl(stdin.as_raw_fd(), FcntlArg::F_GETFL).is_ok_and(|flags| {
+            OFlag::from_bits_truncate(flags) & OFlag::O_ACCMODE == OFlag::O_WRONLY
+        }) {
+            return true;
+        }
+        let mut descriptors = [nix::poll::PollFd::new(
+            stdin.as_fd(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        // One second at a time, so that the relay can see that nobody is
+        // left to relay to. An interrupted wait is not a readable source;
+        // any other failure is left to the read to report.
+        !matches!(
+            nix::poll::poll(&mut descriptors, if wait { 1000_u16 } else { 0 }),
+            Ok(0) | Err(nix::errno::Errno::EINTR)
+        )
+    }
+
+    fn read_input(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(looked) = self.looked.take() {
+            let chunk = looked?;
+            buffer[..chunk.len()].copy_from_slice(&chunk);
+            return Ok(chunk.len());
+        }
+        let read = rustix::io::read(std::io::stdin(), buffer).map_err(std::io::Error::from);
+        #[cfg(test)]
+        if read.is_err() {
+            let pause = FAILED_READ_PAUSE_MILLIS.load(Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+        }
+        read
     }
 }
 
@@ -1810,5 +2106,416 @@ mod tests {
         saturate.abort();
         publisher.abort();
         gate.open();
+    }
+
+    /// A relay source that counts the reads it serves. Its second half
+    /// resolves once the relay has let go of the source.
+    struct WatchedSource<R> {
+        inner: R,
+        reads: Arc<AtomicUsize>,
+        _released: tokio::sync::oneshot::Sender<()>,
+    }
+
+    impl<R: Read> Read for WatchedSource<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::AcqRel);
+            self.inner.read(buffer)
+        }
+    }
+
+    fn watched<R: Read>(
+        inner: R,
+    ) -> (
+        WatchedSource<R>,
+        Arc<AtomicUsize>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (released, release) = tokio::sync::oneshot::channel();
+        let source = WatchedSource {
+            inner,
+            reads: Arc::clone(&reads),
+            _released: released,
+        };
+        (source, reads, release)
+    }
+
+    /// The first `count` bytes of the process's stdout.
+    async fn stdout_bytes(output: &mut MainOutputCursor, count: usize) -> Vec<u8> {
+        let mut received = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while received.len() < count {
+                if let Ok(MainOutput::Stdout(data)) = output.recv().await {
+                    received.extend_from_slice(&data);
+                }
+            }
+        })
+        .await
+        .expect("the process did not receive the launcher's input");
+        received
+    }
+
+    async fn exit_within_five_seconds(
+        child: &mut tokio::process::Child,
+        otherwise: &str,
+    ) -> std::process::ExitStatus {
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .expect(otherwise)
+            .expect("wait for the test process")
+    }
+
+    /// What a relay is given to fail the process with: it only counts its
+    /// calls.
+    fn counted_failure() -> (impl FnOnce() + Clone + Send + 'static, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let failure = move || {
+            counter.fetch_add(1, Ordering::AcqRel);
+        };
+        (failure, calls)
+    }
+
+    /// Control for the relay tests below: with no relay nothing closes the
+    /// process's stdin, so a command that reads to end of input never ends.
+    #[tokio::test]
+    async fn stdin_stays_open_without_a_launcher_relay() {
+        let (mut child, io) = spawn_piped("cat");
+        let _session = MainSession::new(io, child.id().unwrap_or(0), None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), child.wait())
+                .await
+                .is_err(),
+            "cat ended although nothing closed its stdin"
+        );
+    }
+
+    #[tokio::test]
+    async fn launcher_input_reaches_the_process_and_its_end_closes_stdin() {
+        let (mut child, io) = spawn_piped("cat");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+        let mut output = session.subscribe();
+
+        let (failure, failures) = counted_failure();
+
+        session.relay_launcher_input(
+            true,
+            std::io::Cursor::new(b"line1\nline2\n".to_vec()),
+            failure,
+        );
+
+        assert_eq!(stdout_bytes(&mut output, 12).await, b"line1\nline2\n");
+        let status = exit_within_five_seconds(
+            &mut child,
+            "the end of the launcher's input did not close the process's stdin",
+        )
+        .await;
+        assert!(status.success());
+        assert!(session.acquire_input_if_open().unwrap().is_none());
+        assert_eq!(
+            failures.load(Ordering::Acquire),
+            0,
+            "the end of the launcher's input failed the process"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_launcher_input_closes_stdin_at_once() {
+        let (mut child, io) = spawn_piped("cat; echo after-eof");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+        let mut output = session.subscribe();
+
+        session.relay_launcher_input(true, std::io::empty(), || ());
+
+        let status = exit_within_five_seconds(
+            &mut child,
+            "an empty launcher input did not close the process's stdin",
+        )
+        .await;
+        assert!(status.success());
+        assert_eq!(stdout_bytes(&mut output, 10).await, b"after-eof\n");
+        assert!(session.acquire_input_if_open().unwrap().is_none());
+    }
+
+    /// Outside scheduler mode no relay starts: the source is never read and
+    /// the process's stdin stays open for an attached client. This test
+    /// process adopted no launch descriptors, so the runtime's own switch
+    /// answers here as it does for a launch with path inputs.
+    #[tokio::test]
+    async fn launcher_input_is_not_relayed_outside_scheduler_mode() {
+        assert!(!crate::launch_fd::scheduler_mode());
+        let (mut child, io) = spawn_piped("cat");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+        let (source, reads, released) = watched(std::io::empty());
+
+        session.relay_launcher_input(crate::launch_fd::scheduler_mode(), source, || ());
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), released)
+            .await
+            .expect("the source was not let go");
+        assert_eq!(
+            reads.load(Ordering::Acquire),
+            0,
+            "the launcher's input was read outside scheduler mode"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), child.wait())
+                .await
+                .is_err(),
+            "the process's stdin was closed outside scheduler mode"
+        );
+        assert!(session.acquire_input_if_open().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn launcher_input_relay_ends_when_the_process_exits_first() {
+        // A source that never ends, as an idle terminal or pipe never does.
+        let (mut child, io) = spawn_piped("head -c 4");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+        let mut output = session.subscribe();
+        let (source, _reads, released) = watched(std::io::repeat(b'x'));
+
+        session.relay_launcher_input(true, source, || ());
+
+        assert_eq!(stdout_bytes(&mut output, 4).await, b"xxxx");
+        let status = exit_within_five_seconds(&mut child, "the process did not exit").await;
+        assert!(status.success());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), released)
+            .await
+            .expect("the relay kept its source after the process had gone");
+    }
+
+    use std::os::unix::net::UnixStream;
+
+    /// A nonblocking source that holds `sent` and then stays open and silent,
+    /// and the end of it that keeps it open.
+    fn silent_source(sent: &[u8]) -> (UnixStream, UnixStream) {
+        let (reader, mut peer) = UnixStream::pair().expect("a socket pair");
+        reader.set_nonblocking(true).expect("a nonblocking source");
+        peer.write_all(sent).expect("fill the source");
+        (reader, peer)
+    }
+
+    /// Once the process has exited and its session is finished, as
+    /// `SpawnedAgent::wait` finishes it, the relay stops polling a silent
+    /// source and lets go of it.
+    #[tokio::test]
+    async fn launcher_input_relay_ends_when_the_process_exits_and_its_source_is_silent() {
+        let (reader, _peer) = silent_source(b"xxxx");
+        let (mut child, io) = spawn_piped("head -c 4");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+        let mut output = session.subscribe();
+        let (source, _reads, released) = watched(reader);
+
+        session.relay_launcher_input(true, source, || ());
+
+        assert_eq!(stdout_bytes(&mut output, 4).await, b"xxxx");
+        let status = exit_within_five_seconds(&mut child, "the process did not exit").await;
+        let _ = session.finish(status.code().unwrap_or(1), false).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), released)
+            .await
+            .expect("the relay went on polling its silent source after the process had gone");
+    }
+
+    /// The same once a client has closed the process's stdin, whether or not
+    /// the process has exited: the session here is never finished.
+    #[tokio::test]
+    async fn launcher_input_relay_ends_when_stdin_is_closed_and_its_source_is_silent() {
+        let (reader, _peer) = silent_source(b"");
+        let (child, io) = spawn_piped("cat");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+        let (source, _reads, released) = watched(reader);
+
+        session.relay_launcher_input(true, source, || ());
+
+        let (owner, _input) = session.acquire_input().expect("the input lease");
+        session.close_input(owner).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), released)
+            .await
+            .expect("the relay went on polling its silent source after stdin was closed");
+    }
+
+    /// A relay whose thread cannot start (here a stack no address space
+    /// holds) delivers none of the input: it fails the process, as a failed
+    /// read does, and closes the process's stdin.
+    #[tokio::test]
+    async fn a_relay_thread_that_cannot_start_fails_the_process() {
+        let (mut child, io) = spawn_piped("cat");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+        let (failure, failures) = counted_failure();
+
+        let relay = session.relay_launcher_input_on(
+            std::thread::Builder::new().stack_size(1 << 62),
+            true,
+            std::io::Cursor::new(b"unread".to_vec()),
+            failure,
+        );
+
+        assert_eq!(
+            failures.load(Ordering::Acquire),
+            1,
+            "a relay that did not start did not fail the process"
+        );
+        assert_eq!(*relay.borrow(), LauncherInput::Failed);
+        exit_within_five_seconds(&mut child, "the process's stdin stayed open").await;
+        assert!(session.acquire_input_if_open().unwrap().is_none());
+    }
+
+    /// An input that is not relayed is closed to the process and to clients.
+    #[tokio::test]
+    async fn an_unrelayed_input_is_closed() {
+        let (mut child, io) = spawn_piped("cat");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+
+        session.close_unrelayed_input();
+
+        exit_within_five_seconds(&mut child, "the process's stdin stayed open").await;
+        assert!(session.acquire_input_if_open().unwrap().is_none());
+    }
+
+    /// The exit path's question waits, for its bound at most, while the relay
+    /// has not looked at its source yet and while a read is in progress,
+    /// which may have failed already.
+    #[tokio::test]
+    async fn the_verdict_waits_for_the_first_look_and_for_a_read_in_progress() {
+        /// A source whose first look and whose read each end when told to.
+        /// The read says that it has begun, and fails.
+        struct Gated(
+            std::sync::mpsc::Receiver<()>,
+            Option<tokio::sync::oneshot::Sender<()>>,
+        );
+
+        impl LauncherSource for Gated {
+            fn wait_until_readable(&mut self, _wait: bool) -> bool {
+                self.0.recv().is_ok()
+            }
+
+            fn read_input(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                drop(self.1.take());
+                let _ = self.0.recv();
+                Err(std::io::Error::other("fixture read failure"))
+            }
+        }
+
+        let (child, io) = spawn_piped("cat");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+        let (go_on, gate) = std::sync::mpsc::channel();
+        let (begun, mut begins) = tokio::sync::oneshot::channel();
+        let mut relay = session.relay_launcher_input(true, Gated(gate, Some(begun)), || ());
+        let bound = std::time::Duration::from_millis(200);
+
+        for (waited_for, release) in [("the relay's first look", true), ("the read", false)] {
+            let asked = std::time::Instant::now();
+            assert!(!launcher_input_failed(&mut relay, bound).await);
+            assert!(
+                asked.elapsed() >= bound,
+                "the verdict did not wait for {waited_for}"
+            );
+            if release {
+                go_on.send(()).expect("end the first look");
+                let _ = (&mut begins).await;
+            }
+        }
+        go_on.send(()).expect("end the read");
+        assert!(
+            launcher_input_failed(&mut relay, std::time::Duration::from_secs(5)).await,
+            "the read's failure was missed"
+        );
+    }
+
+    /// A read that was interrupted, or that found a nonblocking descriptor
+    /// empty, is tried again: neither is the end of the input.
+    #[tokio::test]
+    async fn launcher_input_relay_retries_an_interrupted_or_empty_read() {
+        struct Stuttering(VecDeque<std::io::Result<&'static [u8]>>);
+
+        impl Read for Stuttering {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.pop_front() {
+                    Some(Ok(data)) => {
+                        buffer[..data.len()].copy_from_slice(data);
+                        Ok(data.len())
+                    }
+                    Some(Err(error)) => Err(error),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let (mut child, io) = spawn_piped("cat");
+        let session = MainSession::new(io, child.id().unwrap_or(0), None);
+        let mut output = session.subscribe();
+        let (failure, failures) = counted_failure();
+
+        session.relay_launcher_input(
+            true,
+            Stuttering(VecDeque::from([
+                Err(std::io::ErrorKind::Interrupted.into()),
+                Ok(&b"one\n"[..]),
+                Err(std::io::ErrorKind::WouldBlock.into()),
+                Ok(&b"two\n"[..]),
+            ])),
+            failure,
+        );
+
+        assert_eq!(stdout_bytes(&mut output, 8).await, b"one\ntwo\n");
+        let status = exit_within_five_seconds(
+            &mut child,
+            "the end of the launcher's input did not close the process's stdin",
+        )
+        .await;
+        assert!(status.success());
+        assert_eq!(
+            failures.load(Ordering::Acquire),
+            0,
+            "a read that is tried again failed the process"
+        );
+    }
+
+    /// A read that fails for good is not the end of the input. The relay
+    /// fails the process and only then closes its stdin, so `cat` does not
+    /// end as if it had copied its whole input.
+    #[tokio::test]
+    async fn a_failed_read_of_the_launcher_input_fails_the_process() {
+        struct Failing;
+
+        impl Read for Failing {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("fixture read failure"))
+            }
+        }
+
+        let (mut child, io) = spawn_piped("cat");
+        let pid = child.id().expect("the test process's pid");
+        let session = MainSession::new(io, pid, None);
+        let failures = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::clone(&failures);
+
+        // Three bytes, then the failure. The process is failed as
+        // `spawn_workload` fails a workload, with SIGTERM.
+        session.relay_launcher_input(true, Read::chain(&b"abc"[..], Failing), move || {
+            failed.fetch_add(1, Ordering::AcqRel);
+            let process = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a pid"));
+            nix::sys::signal::kill(process, nix::sys::signal::Signal::SIGTERM)
+                .expect("signal the test process");
+        });
+
+        let status = exit_within_five_seconds(
+            &mut child,
+            "the process went on after a read of the launcher's input had failed",
+        )
+        .await;
+        assert!(
+            !status.success(),
+            "a failed read of the launcher's input ended the process as the end of its input does"
+        );
+        assert_eq!(failures.load(Ordering::Acquire), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !session.input_closed.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the relay left the process's stdin open after the failed read");
     }
 }

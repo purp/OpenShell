@@ -497,6 +497,7 @@ impl ProcessHandle {
         tls_environment_mode: child_env::TlsEnvironmentMode,
         provider_env: &HashMap<String, String>,
         otlp_relay_active: bool,
+        stdin: Option<(Stdio, ChildStdin)>,
     ) -> Result<Self> {
         Self::spawn_impl(
             launcher,
@@ -509,6 +510,7 @@ impl ProcessHandle {
             tls_environment_mode,
             provider_env,
             otlp_relay_active,
+            stdin,
         )
     }
 
@@ -556,6 +558,7 @@ impl ProcessHandle {
         tls_environment_mode: child_env::TlsEnvironmentMode,
         provider_env: &HashMap<String, String>,
         otlp_relay_active: bool,
+        stdin: Option<(Stdio, ChildStdin)>,
     ) -> Result<Self> {
         let mut cmd = Command::new(program);
         cmd.args(args).kill_on_drop(true);
@@ -582,6 +585,13 @@ impl ProcessHandle {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
         }
+        // Scheduler mode (brokered-openshell prototype): a standard input
+        // that the caller made in place of the pipe, and the end of it that
+        // the main session keeps.
+        let session_stdin = stdin.map(|(workload, session)| {
+            cmd.stdin(workload);
+            session
+        });
 
         // Build the entrypoint's environment. It also strips supervisor-only
         // identity material: the entrypoint drops to the sandbox user before
@@ -682,7 +692,9 @@ impl ProcessHandle {
             ProcessIo::Pty(master)
         } else {
             ProcessIo::Pipes {
-                stdin: child.stdin.take().expect("canonical stdin must be piped"),
+                stdin: session_stdin
+                    .or_else(|| child.stdin.take())
+                    .expect("canonical stdin must be piped"),
                 stdout: child.stdout.take().expect("canonical stdout must be piped"),
                 stderr: child.stderr.take().expect("canonical stderr must be piped"),
             }
