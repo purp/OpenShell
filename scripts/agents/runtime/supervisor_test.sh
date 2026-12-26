@@ -322,6 +322,137 @@ printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done
     printf 'ok - runtime options render into the prompt and fail closed when missing\n'
 }
 
+wait_for() {
+    local description="$1"
+    shift
+    local attempt
+    for attempt in $(seq 1 100); do
+        if "$@"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    fail "timed out waiting for $description"
+}
+
+status_is() {
+    grep -Fq "\"supervisor_state\":\"$2\"" "$1/status.json" 2>/dev/null
+}
+
+wait_for_exit() {
+    local pid="$1"
+    local attempt
+    for attempt in $(seq 1 100); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid"
+            return
+        fi
+        sleep 0.1
+    done
+    kill "$pid" 2>/dev/null || true
+    fail "supervisor did not finish after wake"
+}
+
+wake_supervisor() {
+    OPENSHELL_AGENT_STATE_DIR="$1" bash "$SUPERVISOR_UNDER_TEST" wake
+}
+
+test_wake_ends_sleep_and_starts_next_cycle() {
+    local tmp pid
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" '
+state_file="${OPENSHELL_AGENT_TEST_STATE:?}"
+count=0
+if [[ -f "$state_file" ]]; then count="$(cat "$state_file")"; fi
+count=$((count + 1))
+printf "%s\n" "$count" > "$state_file"
+if [[ "$count" -lt 2 ]]; then
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"blocked\",\"reason\":\"needs_author\",\"next_poll_seconds\":600}"
+else
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+fi
+'
+
+    OPENSHELL_AGENT_TEST_STATE="$tmp/count" OPENSHELL_AGENT_HEARTBEAT_SECONDS=60 \
+        run_supervisor "$tmp/payload" watch "$tmp/output" &
+    pid=$!
+    wait_for "sleeping state" status_is "$tmp/payload/state" sleeping
+    assert_contains "$tmp/payload/state/status.json" '"trigger":"start"'
+    wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output" || fail "wake command failed"
+    wait_for_exit "$pid" || fail "supervisor failed after wake"
+
+    assert_contains "$tmp/wake-output" "wake requested; the next cycle starts within a few seconds"
+    assert_contains "$tmp/output" "openshell-agent: wake requested; ending sleep (was "
+    assert_contains "$tmp/output" "starting watch cycle 2 with harness test (trigger: wake)"
+    assert_contains "$tmp/output" "openshell-agent: complete (done)"
+    assert_contains "$tmp/payload/state/status.json" '"trigger":"wake"'
+    grep -F '"cycle":2' "$tmp/payload/state/history.jsonl" | grep -Fq '"supervisor_state":"running","trigger":"wake"' ||
+        fail "history does not record the wake-triggered cycle"
+    [[ "$(cat "$tmp/count")" -eq 2 ]] || fail "expected exactly two cycles"
+    [[ ! -e "$tmp/payload/state/wake-request" ]] || fail "wake request was not consumed"
+    printf 'ok - wake ends sleep and starts next cycle\n'
+}
+
+test_wake_during_cycle_runs_one_more_cycle() {
+    local tmp pid
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" '
+state_file="${OPENSHELL_AGENT_TEST_STATE:?}"
+count=0
+if [[ -f "$state_file" ]]; then count="$(cat "$state_file")"; fi
+count=$((count + 1))
+printf "%s\n" "$count" > "$state_file"
+if [[ "$count" -lt 2 ]]; then
+    touch "${state_file}.started"
+    while [[ ! -e "${state_file}.release" ]]; do sleep 0.1; done
+    touch "${state_file}.finished"
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"waiting\",\"reason\":\"checks_pending\",\"next_poll_seconds\":600}"
+else
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+fi
+'
+
+    OPENSHELL_AGENT_TEST_STATE="$tmp/count" \
+        run_supervisor "$tmp/payload" watch "$tmp/output" &
+    pid=$!
+    wait_for "active cycle" test -e "$tmp/count.started"
+    wait_for "running state" status_is "$tmp/payload/state" running
+    wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output" || fail "wake command failed"
+    assert_contains "$tmp/wake-output" "cycle 1 is still running, so the next cycle starts as soon as it finishes"
+    sleep 0.5
+    [[ ! -e "$tmp/count.finished" ]] || fail "wake interrupted the active cycle"
+    kill -0 "$pid" 2>/dev/null || fail "wake stopped the supervisor"
+    touch "$tmp/count.release"
+    wait_for_exit "$pid" || fail "supervisor failed after wake"
+
+    [[ -e "$tmp/count.finished" ]] || fail "active cycle did not finish"
+    assert_contains "$tmp/output" "openshell-agent: waiting (checks_pending); sleeping 600s outside harness"
+    assert_contains "$tmp/output" "openshell-agent: wake requested; ending sleep (was 600s until next cycle)"
+    assert_contains "$tmp/output" "starting watch cycle 2 with harness test (trigger: wake)"
+    grep -F '"cycle":1' "$tmp/payload/state/history.jsonl" | grep -F '"supervisor_state":"sleeping"' |
+        grep -Fq '"wake_pending":true' || fail "sleeping record does not show the pending wake"
+    [[ "$(cat "$tmp/count")" -eq 2 ]] || fail "expected exactly one extra cycle"
+    printf 'ok - wake during cycle runs one more cycle without interrupting it\n'
+}
+
+test_wake_refuses_without_running_watch_supervisor() {
+    local tmp
+    tmp="$(mktemp -d)"
+    if wake_supervisor "$tmp/state" 2> "$tmp/wake-output"; then
+        fail "wake succeeded without a supervisor"
+    fi
+    assert_contains "$tmp/wake-output" "no supervisor pid file"
+
+    make_payload "$tmp/payload" 'printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"'
+    run_supervisor "$tmp/payload" watch "$tmp/output"
+    if wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output"; then
+        fail "wake succeeded after the supervisor exited"
+    fi
+    assert_contains "$tmp/wake-output" "is not running"
+    [[ ! -e "$tmp/payload/state/wake-request" ]] || fail "wake request left behind"
+    printf 'ok - wake refuses without a running watch supervisor\n'
+}
+
 test_once_requires_sentinel
 test_renders_runtime_options
 test_watch_retries_missing_sentinel_until_complete
@@ -335,3 +466,6 @@ test_persists_agent_notes_and_terminal_state
 test_bounds_state_history
 test_runtime_prompt_is_literal_and_stable
 test_missing_runtime_task_fails_closed
+test_wake_ends_sleep_and_starts_next_cycle
+test_wake_during_cycle_runs_one_more_cycle
+test_wake_refuses_without_running_watch_supervisor

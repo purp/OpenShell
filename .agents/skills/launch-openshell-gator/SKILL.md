@@ -400,6 +400,38 @@ openshell --gateway "$gateway_name" sandbox get "$sandbox_name"
 
 If `sandbox get` is not supported by the local CLI shape, use `openshell sandbox --help` and follow the current command help.
 
+### Wake A Watcher
+
+When the user pushes a fix, replies to a finding, or clears a blocker and wants
+the watcher to check now, wake it instead of deleting and relaunching the
+sandbox:
+
+```bash
+gateway_name="<selected-gateway-name>"
+sandbox_name="<safe-sandbox-name>"
+[[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+
+openshell --gateway "$gateway_name" sandbox exec "$sandbox_name" -- sh -c '
+  grep -q "\"trigger\"" /sandbox/.openshell-agent/status.json ||
+    { echo "watcher payload predates wake support; relaunch it to wake" >&2; exit 1; }
+  exec bash /etc/openshell/agent-payload/runtime/supervisor.sh wake'
+```
+
+- The `trigger` precheck matters. On payloads without wake support,
+  `supervisor.sh` ignores the argument and could start a second supervisor.
+- A sleeping watcher logs `openshell-agent: wake requested; ending sleep (was Ns until next cycle)`
+  and then `starting watch cycle N ... (trigger: wake)` within a few seconds.
+- If a cycle is running, the cycle is not interrupted. One more cycle starts as
+  soon as it finishes. Until then, `status.json` shows `"wake_pending":true`.
+- `status.json` and `history.jsonl` records have a `trigger` field: `start`,
+  `schedule`, `retry`, or `wake`.
+- Waking does not restart the agent or reset state, history, or providers.
+  The same-head duplicate-post guard and review budgets still apply, so a wake
+  with nothing new to report posts nothing.
+- The command exits non-zero if the watcher is not running, is in `--once`
+  mode, or has reached a terminal state.
+
 ### Interpret Common Sentinels
 
 | Sentinel | Meaning | Operator action |

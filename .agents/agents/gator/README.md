@@ -168,6 +168,34 @@ default `--option reviewer=single` runs the generalist alone.
 The specialist budget counts consults per review. It is separate from the
 three-round budget for posting new Warnings.
 
+### Wake a watcher
+
+After you push a fix, reply to a finding, or clear a blocker, you can tell a
+running watcher to check now instead of waiting for its next scheduled poll:
+
+```shell
+openshell --gateway docker-dev sandbox exec gtr-pr-1234 -- \
+  bash /etc/openshell/agent-payload/runtime/supervisor.sh wake
+```
+
+If the watcher is sleeping, its next cycle starts within a few seconds. If a
+cycle is already running, the cycle is not interrupted. The supervisor starts
+one more cycle as soon as it finishes, instead of sleeping. Repeated wakes
+before that cycle starts are merged into one. Waking does not restart the agent or reset
+its state, history, or providers. It also does not bypass Gator's guards: the
+same-head duplicate-post guard and review budgets still apply. A wake with
+nothing new to report produces no new GitHub activity.
+
+Each record in `/sandbox/.openshell-agent/status.json` and `history.jsonl`
+has a `trigger` field: `start`, `schedule`, `retry`, or `wake`. Its
+`wake_pending` field is `true` while a requested wake waits for the active
+cycle to finish. The command fails if the agent is not running, ran in `--once`
+mode, or has reached a terminal state. Only watchers started from payloads that
+include wake support can be woken. Check that the watcher's `status.json` has a
+`trigger` field first. On older payloads, `supervisor.sh` ignores the `wake`
+argument. If the sandbox environment includes the agent settings, it may start
+a second supervisor.
+
 The launcher preserves gateway-owned Codex refresh material without reading host refresh material or forcing rotation on subsequent launches. Lookup, configuration, and rotation errors fail the launch rather than triggering an automatic reset. After reauthenticating Codex locally, pass `--reset-refresh` only when you intend to replace the shared provider's refresh ownership; this affects other sandboxes using that provider.
 
 Workspace secrets are optional. Existing provider-owned refresh material remains supported; do not move a rotating Codex refresh token into a shared workspace secret merely to launch more Gators.
