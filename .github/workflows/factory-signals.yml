@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Factory issue signals
+on:
+  issues:
+    types: [labeled]
+permissions:
+  id-token: write
+jobs:
+  publish:
+    if: >-
+      vars.FACTORY_PROVIDER != '' && vars.FACTORY_TOPIC != '' &&
+      github.event.issue.state == 'open' &&
+      (github.event.label.name == 'state:triage-needed' ||
+       github.event.label.name == 'state:accepted')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Publish issue identifiers
+        shell: python
+        env:
+          PROVIDER: ${{ vars.FACTORY_PROVIDER }}
+          TOPIC: ${{ vars.FACTORY_TOPIC }}
+        run: |
+          import base64, json, os, re, urllib.parse, urllib.request
+
+          def request(url, data=None, token=None):
+              headers = {"Content-Type": "application/json"}
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              req = urllib.request.Request(url, data=json.dumps(data).encode() if data else None, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  return json.load(response)
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as stream:
+              event = json.load(stream)
+          issue = event["issue"]
+          trigger = event["label"]["name"]
+          if event["action"] != "labeled" or issue["state"] != "open" or "pull_request" in issue:
+              raise SystemExit(0)
+          if trigger not in ("state:accepted", "state:triage-needed"):
+              raise SystemExit(0)
+          message = dict(repository_id=event["repository"]["id"], trigger=trigger,
+                         number=issue["number"], item_id=issue["id"], run_id=int(os.environ["GITHUB_RUN_ID"]))
+          provider, topic = os.environ["PROVIDER"], os.environ["TOPIC"]
+          if not re.fullmatch(r"projects/[0-9]+/locations/global/workloadIdentityPools/[\w-]+/providers/[\w-]+", provider):
+              raise SystemExit("Invalid provider")
+          if not re.fullmatch(r"projects/[\w-]+/topics/[\w-]+", topic):
+              raise SystemExit("Invalid topic")
+          audience = "//iam.googleapis.com/" + provider
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&" + urllib.parse.urlencode({"audience": "https:" + audience})
+          jwt = request(url, token=os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])["value"]
+          access = request("https://sts.googleapis.com/v1/token", {
+              "audience": audience, "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
+              "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
+              "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt", "subjectToken": jwt,
+              "scope": "https://www.googleapis.com/auth/pubsub",
+          })["access_token"]
+          data = base64.b64encode(json.dumps(message).encode()).decode()
+          result = request("https://pubsub.googleapis.com/v1/" + topic + ":publish",
+                           {"messages": [{"data": data}]}, access)
+          print("Published", result["messageIds"][0])
