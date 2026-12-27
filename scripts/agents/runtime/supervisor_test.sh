@@ -52,6 +52,8 @@ run_supervisor() {
         OPENSHELL_AGENT_STATE_DIR="${OPENSHELL_AGENT_TEST_STATE_DIR:-$payload_dir/state}" \
         OPENSHELL_AGENT_STATE_HISTORY_LIMIT="${OPENSHELL_AGENT_STATE_HISTORY_LIMIT:-100}" \
         OPENSHELL_AGENT_TEST_STATE="${OPENSHELL_AGENT_TEST_STATE:-}" \
+        OPENSHELL_AGENT_WAKE_POLL_SECONDS="${OPENSHELL_AGENT_WAKE_POLL_SECONDS:-5}" \
+        timeout -k 5 "${SUPERVISOR_TEST_TIMEOUT_SECONDS:-60}" \
         bash "$payload_dir/runtime/supervisor.sh" > "$output_file" 2>&1
     local status=$?
     set -e
@@ -322,6 +324,146 @@ printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done
     printf 'ok - runtime options render into the prompt and fail closed when missing\n'
 }
 
+# Adapter preamble shared by the wake tests: counts cycles and locates the
+# payload's supervisor so a cycle can act as the operator's wake command.
+WAKE_ADAPTER_PREAMBLE='
+state_file="${OPENSHELL_AGENT_TEST_STATE:?}"
+supervisor="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/supervisor.sh"
+count=0
+if [[ -f "$state_file" ]]; then count="$(cat "$state_file")"; fi
+count=$((count + 1))
+printf "%s\n" "$count" > "$state_file"
+'
+
+assert_history_trigger() {
+    local history="$1"
+    local cycle="$2"
+    local trigger="$3"
+    grep -F "\"cycle\":$cycle," "$history" | grep -Fq "\"trigger\":\"$trigger\"" ||
+        { sed -n '1,50p' "$history" >&2; fail "cycle $cycle not recorded with trigger $trigger"; }
+}
+
+test_wake_ends_sleep() {
+    local tmp start elapsed
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" "$WAKE_ADAPTER_PREAMBLE"'
+if [[ "$count" -eq 1 ]]; then
+    # Fire the wake after this cycle ends, while the supervisor sleeps. Detach
+    # from the cycle output pipe so the cycle itself is not held open.
+    (sleep 2; bash "$supervisor" wake) > "${state_file}.wake" 2>&1 < /dev/null &
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"blocked\",\"reason\":\"needs_author\",\"next_poll_seconds\":600}"
+    exit 0
+fi
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+'
+
+    start=$SECONDS
+    OPENSHELL_AGENT_TEST_STATE="$tmp/count" SUPERVISOR_TEST_TIMEOUT_SECONDS=30 \
+        run_supervisor "$tmp/payload" watch "$tmp/output" || fail "woken watcher did not complete"
+    elapsed=$((SECONDS - start))
+    [[ "$elapsed" -lt 20 ]] || fail "wake did not end the 600s sleep promptly (${elapsed}s)"
+    assert_contains "$tmp/output" "sleeping 600s outside harness"
+    assert_contains "$tmp/output" "openshell-agent: wake requested; ending sleep (was "
+    assert_contains "$tmp/output" "starting watch cycle 2 with harness test (trigger: wake)"
+    assert_contains "$tmp/output" "openshell-agent: complete (done)"
+    assert_contains "$tmp/count.wake" "the next cycle starts within a few seconds"
+    assert_history_trigger "$tmp/payload/state/history.jsonl" 1 initial
+    assert_history_trigger "$tmp/payload/state/history.jsonl" 2 wake
+    assert_contains "$tmp/payload/state/status.json" '"trigger":"wake"'
+    [[ ! -e "$tmp/payload/state/supervisor.pid" ]] || fail "pid file left after completion"
+    [[ ! -e "$tmp/payload/state/wake.request" ]] || fail "wake request not consumed"
+    printf 'ok - wake ends a watch sleep and records the wake trigger\n'
+}
+
+test_wake_during_cycle_runs_one_more_cycle() {
+    local tmp start elapsed
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" "$WAKE_ADAPTER_PREAMBLE"'
+if [[ "$count" -eq 1 ]]; then
+    bash "$supervisor" wake > "${state_file}.wake" 2>&1
+    # The wake must not interrupt the running cycle.
+    sleep 1
+    printf "%s\n" "cycle-one-finished"
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"waiting\",\"reason\":\"checks_pending\",\"next_poll_seconds\":600}"
+    exit 0
+fi
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+'
+
+    start=$SECONDS
+    OPENSHELL_AGENT_TEST_STATE="$tmp/count" SUPERVISOR_TEST_TIMEOUT_SECONDS=30 \
+        run_supervisor "$tmp/payload" watch "$tmp/output" || fail "mid-cycle wake broke the watcher"
+    elapsed=$((SECONDS - start))
+    [[ "$elapsed" -lt 20 ]] || fail "mid-cycle wake still slept (${elapsed}s)"
+    assert_contains "$tmp/count.wake" "cycle 1 is running, so one more cycle starts when it finishes"
+    assert_contains "$tmp/output" "cycle-one-finished"
+    assert_contains "$tmp/output" "wake requested during cycle 1; starting next cycle without sleeping"
+    assert_contains "$tmp/output" "starting watch cycle 2 with harness test (trigger: wake)"
+    [[ "$(cat "$tmp/count")" -eq 2 ]] || fail "expected exactly one extra cycle"
+    assert_history_trigger "$tmp/payload/state/history.jsonl" 1 initial
+    assert_history_trigger "$tmp/payload/state/history.jsonl" 2 wake
+    printf 'ok - wake during an active cycle runs one more cycle without interrupting it\n'
+}
+
+test_wake_request_file_without_signal() {
+    local tmp
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" "$WAKE_ADAPTER_PREAMBLE"'
+if [[ "$count" -eq 1 ]]; then
+    # Simulate an undeliverable USR1: only the request file appears.
+    (sleep 2; date > "$OPENSHELL_AGENT_STATE_DIR/wake.request") > /dev/null 2>&1 < /dev/null &
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"waiting\",\"reason\":\"checks_pending\",\"next_poll_seconds\":600}"
+    exit 0
+fi
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+'
+
+    OPENSHELL_AGENT_TEST_STATE="$tmp/count" OPENSHELL_AGENT_WAKE_POLL_SECONDS=1 \
+        SUPERVISOR_TEST_TIMEOUT_SECONDS=20 \
+        run_supervisor "$tmp/payload" watch "$tmp/output" || fail "request-file wake was not noticed"
+    assert_contains "$tmp/output" "openshell-agent: wake requested; ending sleep (was "
+    assert_history_trigger "$tmp/payload/state/history.jsonl" 2 wake
+    printf 'ok - wake request file is noticed without a signal\n'
+}
+
+test_scheduled_cycles_record_schedule_trigger() {
+    local tmp
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" "$WAKE_ADAPTER_PREAMBLE"'
+if [[ "$count" -eq 1 ]]; then
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"waiting\",\"reason\":\"checks_pending\",\"next_poll_seconds\":1}"
+    exit 0
+fi
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+'
+    OPENSHELL_AGENT_TEST_STATE="$tmp/count" run_supervisor "$tmp/payload" watch "$tmp/output"
+    assert_history_trigger "$tmp/payload/state/history.jsonl" 2 schedule
+    printf 'ok - scheduled cycles record the schedule trigger\n'
+}
+
+test_wake_without_running_watcher_fails() {
+    local tmp
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" 'exit 0'
+    mkdir -p "$tmp/state"
+
+    if OPENSHELL_AGENT_STATE_DIR="$tmp/state" timeout -k 5 10 \
+        bash "$tmp/payload/runtime/supervisor.sh" wake > "$tmp/output" 2>&1; then
+        fail "wake succeeded without a supervisor"
+    fi
+    assert_contains "$tmp/output" "no running watch-mode supervisor"
+
+    # A PID file left by an unclean exit must not be trusted.
+    printf '%s\n' "$$" > "$tmp/state/supervisor.pid"
+    if OPENSHELL_AGENT_STATE_DIR="$tmp/state" timeout -k 5 10 \
+        bash "$tmp/payload/runtime/supervisor.sh" wake > "$tmp/output" 2>&1; then
+        fail "wake trusted a stale pid file"
+    fi
+    assert_contains "$tmp/output" "watch-mode supervisor is not running"
+    [[ ! -e "$tmp/state/wake.request" ]] || fail "wake request written for a stopped watcher"
+    printf 'ok - wake fails clearly without a running watcher\n'
+}
+
 test_once_requires_sentinel
 test_renders_runtime_options
 test_watch_retries_missing_sentinel_until_complete
@@ -335,3 +477,8 @@ test_persists_agent_notes_and_terminal_state
 test_bounds_state_history
 test_runtime_prompt_is_literal_and_stable
 test_missing_runtime_task_fails_closed
+test_scheduled_cycles_record_schedule_trigger
+test_wake_ends_sleep
+test_wake_during_cycle_runs_one_more_cycle
+test_wake_request_file_without_signal
+test_wake_without_running_watcher_fails

@@ -5,6 +5,68 @@
 
 set -euo pipefail
 
+# Wake protocol shared by the supervisor and the `wake` subcommand. Both sides
+# use only the state directory, so `wake` works through `openshell sandbox exec`
+# without the supervisor's environment.
+WAKE_STATE_DIR="${OPENSHELL_AGENT_STATE_DIR:-/sandbox/.openshell-agent}"
+WAKE_REQUEST_FILE="$WAKE_STATE_DIR/wake.request"
+SUPERVISOR_PID_FILE="$WAKE_STATE_DIR/supervisor.pid"
+
+supervisor_pid_alive() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    if ! kill -0 "$pid" 2>/dev/null; then
+        # A different user may own the supervisor; /proc still shows liveness.
+        [[ -d "/proc/$pid" ]] || return 1
+    fi
+    # Guard against PID reuse after an unclean supervisor exit.
+    if [[ -r "/proc/$pid/cmdline" ]]; then
+        tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q 'supervisor\.sh' || return 1
+    fi
+    return 0
+}
+
+# `supervisor.sh wake`: ask a running watch-mode supervisor to cycle now. It
+# never waits for the cycle; it records a request and nudges the supervisor.
+wake_command() {
+    local pid state cycle tmp
+    if [[ ! -f "$SUPERVISOR_PID_FILE" ]]; then
+        echo "openshell-agent: no running watch-mode supervisor (state dir: $WAKE_STATE_DIR)" >&2
+        return 1
+    fi
+    pid="$(head -n 1 "$SUPERVISOR_PID_FILE" 2>/dev/null || true)"
+    if ! supervisor_pid_alive "$pid"; then
+        echo "openshell-agent: watch-mode supervisor is not running (stale pid ${pid:-<empty>})" >&2
+        return 1
+    fi
+    if [[ -f "$WAKE_STATE_DIR/status.json" ]]; then
+        state="$(sed -nE 's/.*"supervisor_state":"([^"]*)".*/\1/p' "$WAKE_STATE_DIR/status.json" | head -n 1)"
+        cycle="$(sed -nE 's/.*"cycle":([0-9]+).*/\1/p' "$WAKE_STATE_DIR/status.json" | head -n 1)"
+    fi
+    if [[ "${state:-}" == "terminal" ]]; then
+        echo "openshell-agent: agent already reached a terminal state; nothing to wake" >&2
+        return 1
+    fi
+
+    tmp="$(mktemp "$WAKE_STATE_DIR/.wake.XXXXXX")"
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$tmp"
+    mv "$tmp" "$WAKE_REQUEST_FILE"
+
+    if ! kill -USR1 "$pid" 2>/dev/null; then
+        echo "openshell-agent: could not signal supervisor pid $pid; it will notice the wake request within ${OPENSHELL_AGENT_WAKE_POLL_SECONDS:-5}s" >&2
+    fi
+    if [[ "${state:-}" == "running" ]]; then
+        echo "openshell-agent: wake requested; cycle ${cycle:-?} is running, so one more cycle starts when it finishes"
+    else
+        echo "openshell-agent: wake requested; the next cycle starts within a few seconds"
+    fi
+}
+
+if [[ "${1:-}" == "wake" ]]; then
+    wake_command
+    exit $?
+fi
+
 require_env() {
     local name="$1"
     [[ -n "${!name:-}" ]] || { echo "missing required env: $name" >&2; exit 1; }
@@ -23,6 +85,7 @@ HEARTBEAT_SECONDS="${OPENSHELL_AGENT_HEARTBEAT_SECONDS:-60}"
 STATE_DIR="${OPENSHELL_AGENT_STATE_DIR:-/sandbox/.openshell-agent}"
 STATE_HISTORY_LIMIT="${OPENSHELL_AGENT_STATE_HISTORY_LIMIT:-100}"
 MAX_NOTES_LENGTH="${OPENSHELL_AGENT_MAX_NOTES_LENGTH:-2048}"
+WAKE_POLL_SECONDS="${OPENSHELL_AGENT_WAKE_POLL_SECONDS:-5}"
 MAX_SLEEP_SECONDS=86400
 
 [[ -f "$PROMPT_FILE" ]] || { echo "missing agent prompt: $PROMPT_FILE" >&2; exit 1; }
@@ -71,6 +134,7 @@ esac
 [[ "$POLL_INTERVAL_SECONDS" -gt 0 ]] || { echo "OPENSHELL_AGENT_POLL_INTERVAL_SECONDS must be greater than zero" >&2; exit 2; }
 [[ "$STATE_HISTORY_LIMIT" -gt 0 ]] || { echo "OPENSHELL_AGENT_STATE_HISTORY_LIMIT must be greater than zero" >&2; exit 2; }
 [[ "$MAX_NOTES_LENGTH" -gt 0 ]] || { echo "OPENSHELL_AGENT_MAX_NOTES_LENGTH must be greater than zero" >&2; exit 2; }
+[[ "$WAKE_POLL_SECONDS" =~ ^[0-9]+$ ]] && [[ "$WAKE_POLL_SECONDS" -gt 0 ]] || { echo "OPENSHELL_AGENT_WAKE_POLL_SECONDS must be a positive integer" >&2; exit 2; }
 
 json_string_field() {
     local json="$1"
@@ -144,12 +208,13 @@ state_record_json() {
             --arg harness "$OPENSHELL_AGENT_HARNESS" \
             --arg run_mode "$RUN_MODE" \
             --argjson cycle "$cycle" \
+            --arg trigger "$cycle_trigger" \
             --arg supervisor_state "$supervisor_state" \
             --arg harness_status "$harness_status" \
             --argjson result "$result_json" \
             '{schema_version:1, recorded_at:$recorded_at, agent_id:$agent_id,
               harness:$harness, run_mode:$run_mode, cycle:$cycle,
-              supervisor_state:$supervisor_state,
+              trigger:$trigger, supervisor_state:$supervisor_state,
               harness_exit_code:(if $harness_status == "" then null else ($harness_status | tonumber) end),
               result:$result}'
         return
@@ -158,7 +223,7 @@ state_record_json() {
 import json
 import sys
 
-recorded_at, agent_id, harness, run_mode, cycle, state, harness_status, result = sys.argv[1:]
+recorded_at, agent_id, harness, run_mode, cycle, trigger, state, harness_status, result = sys.argv[1:]
 print(json.dumps({
     "schema_version": 1,
     "recorded_at": recorded_at,
@@ -166,12 +231,13 @@ print(json.dumps({
     "harness": harness,
     "run_mode": run_mode,
     "cycle": int(cycle),
+    "trigger": trigger,
     "supervisor_state": state,
     "harness_exit_code": int(harness_status) if harness_status else None,
     "result": json.loads(result),
 }, separators=(",", ":")))
 ' "$recorded_at" "${OPENSHELL_AGENT_ID:-unknown}" "$OPENSHELL_AGENT_HARNESS" \
-        "$RUN_MODE" "$cycle" "$supervisor_state" "$harness_status" "$result_json"
+        "$RUN_MODE" "$cycle" "$cycle_trigger" "$supervisor_state" "$harness_status" "$result_json"
 }
 
 persist_state() {
@@ -231,27 +297,78 @@ safe_sleep_seconds() {
     printf '%s\n' "$value"
 }
 
+wake_pending() {
+    [[ "$wake_signal_received" -eq 1 ]] || [[ -f "$WAKE_REQUEST_FILE" ]]
+}
+
+# Consume any pending wake request. A request made before a cycle starts is
+# satisfied by that cycle; requests made during the cycle stay pending.
+consume_wake_request() {
+    wake_signal_received=0
+    rm -f "$WAKE_REQUEST_FILE"
+}
+
+on_wake_signal() {
+    wake_signal_received=1
+    if [[ -n "${sleep_pid:-}" ]]; then
+        kill "$sleep_pid" 2>/dev/null || true
+    fi
+}
+
+# Sleep between watch cycles. Returns early when an operator wakes the agent;
+# the caller reads `sleep_woken` to tell the two outcomes apart. Waits are
+# sliced to WAKE_POLL_SECONDS so a wake request file is noticed even when the
+# USR1 nudge cannot be delivered.
 sleep_with_heartbeat() {
     local total_seconds="$1"
     local reason="$2"
     local remaining="$total_seconds"
-
-    if [[ "$HEARTBEAT_SECONDS" -le 0 ]]; then
-        sleep "$remaining"
-        return
-    fi
+    local since_heartbeat=0
+    local started_at="$SECONDS"
+    local slept=0
+    local left
+    sleep_woken=0
 
     while [[ "$remaining" -gt 0 ]]; do
-        local chunk="$remaining"
-        if [[ "$chunk" -gt "$HEARTBEAT_SECONDS" ]]; then
-            chunk="$HEARTBEAT_SECONDS"
+        if wake_pending; then
+            if [[ "$slept" -eq 0 ]]; then
+                echo "openshell-agent: wake requested during cycle $cycle; starting next cycle without sleeping" >&2
+            else
+                left=$((total_seconds - (SECONDS - started_at)))
+                [[ "$left" -gt 0 ]] || left=0
+                echo "openshell-agent: wake requested; ending sleep (was ${left}s until next cycle)" >&2
+            fi
+            sleep_woken=1
+            return 0
         fi
 
-        sleep "$chunk"
-        remaining=$((remaining - chunk))
+        local chunk="$remaining"
+        if [[ "$chunk" -gt "$WAKE_POLL_SECONDS" ]]; then
+            chunk="$WAKE_POLL_SECONDS"
+        fi
+        if [[ "$HEARTBEAT_SECONDS" -gt 0 ]] && [[ "$chunk" -gt $((HEARTBEAT_SECONDS - since_heartbeat)) ]]; then
+            chunk=$((HEARTBEAT_SECONDS - since_heartbeat))
+        fi
 
-        if [[ "$remaining" -gt 0 ]]; then
-            echo "openshell-agent: still waiting ($reason); next cycle in ${remaining}s" >&2
+        slept=1
+        sleep "$chunk" &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || true
+        sleep_pid=""
+
+        # An interrupted slice did not elapse in full; the loop head handles
+        # the wake without counting it.
+        if [[ "$wake_signal_received" -eq 1 ]]; then
+            continue
+        fi
+        remaining=$((remaining - chunk))
+        since_heartbeat=$((since_heartbeat + chunk))
+
+        if [[ "$HEARTBEAT_SECONDS" -gt 0 ]] && [[ "$since_heartbeat" -ge "$HEARTBEAT_SECONDS" ]]; then
+            since_heartbeat=0
+            if [[ "$remaining" -gt 0 ]]; then
+                echo "openshell-agent: still waiting ($reason); next cycle in ${remaining}s" >&2
+            fi
         fi
     done
 }
@@ -289,6 +406,7 @@ retry_watch_cycle() {
         echo "openshell-agent: transient watch failure $transient_failures ($reason); retrying in ${retry_seconds}s" >&2
     fi
     sleep_with_heartbeat "$retry_seconds" "$reason"
+    next_trigger="$([[ "$sleep_woken" -eq 1 ]] && printf wake || printf retry)"
     if [[ "$advance_backoff" == "true" ]]; then
         transient_backoff_seconds=$((transient_backoff_seconds * 2))
         cap_transient_backoff
@@ -327,13 +445,38 @@ run_cycle() {
 }
 
 cycle=0
+cycle_trigger="initial"
+next_trigger="initial"
 transient_failures=0
 transient_backoff_seconds=30
 cap_transient_backoff
+wake_signal_received=0
+sleep_woken=0
+sleep_pid=""
+
+# Wake requests never interrupt a running harness: bash defers this trap until
+# the foreground cycle pipeline exits, and the flag is checked before sleeping.
+trap on_wake_signal USR1
+
+if [[ "$RUN_MODE" == "watch" ]]; then
+    mkdir -p "$STATE_DIR"
+    # A wake requested before this supervisor started is stale.
+    rm -f "$WAKE_REQUEST_FILE"
+    printf '%s\n' "$$" > "$SUPERVISOR_PID_FILE"
+    # Normal exits (complete, terminal failure, errors) retire the PID file so
+    # later wake attempts report that no watcher is running.
+    trap 'if [[ "$(head -n 1 "$SUPERVISOR_PID_FILE" 2>/dev/null || true)" == "$$" ]]; then rm -f "$SUPERVISOR_PID_FILE"; fi' EXIT
+fi
 
 while true; do
     cycle=$((cycle + 1))
-    echo "openshell-agent: starting $RUN_MODE cycle $cycle with harness $OPENSHELL_AGENT_HARNESS" >&2
+    cycle_trigger="$next_trigger"
+    if [[ "$RUN_MODE" == "watch" ]] && wake_pending; then
+        cycle_trigger="wake"
+        consume_wake_request
+    fi
+    next_trigger="schedule"
+    echo "openshell-agent: starting $RUN_MODE cycle $cycle with harness $OPENSHELL_AGENT_HARNESS (trigger: $cycle_trigger)" >&2
     persist_state "running"
     output_file="$(mktemp /tmp/openshell-agent-cycle.XXXXXX)"
 
@@ -403,6 +546,7 @@ while true; do
             transient_backoff_seconds=30
             echo "openshell-agent: $status ($reason); sleeping ${next_poll_seconds}s outside harness" >&2
             sleep_with_heartbeat "$next_poll_seconds" "$reason"
+            next_trigger="$([[ "$sleep_woken" -eq 1 ]] && printf wake || printf schedule)"
             ;;
         transient_failure)
             persist_state "$([[ "$RUN_MODE" == "once" ]] && printf terminal || printf sleeping)" "$harness_status" "$result_json"

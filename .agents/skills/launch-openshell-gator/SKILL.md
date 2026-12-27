@@ -369,7 +369,8 @@ The launcher streams image-build and provisioning output to the terminal. Import
 
 - `Built image ...` means the local image build completed.
 - `Created sandbox: <name>` means OpenShell accepted the sandbox.
-- `openshell-agent: starting watch cycle` means the in-sandbox supervisor began a bounded cycle.
+- `openshell-agent: starting watch cycle N with harness ... (trigger: T)` means the in-sandbox supervisor began a bounded cycle. `T` is `initial`, `schedule`, `retry`, or `wake`.
+- `openshell-agent: wake requested; ending sleep (was Ns until next cycle)` means an operator wake ended a watch sleep early.
 - `OpenAI Codex v...` plus `model: ...` confirms the Codex CLI and model actually used.
 - `OPENSHELL_AGENT_RESULT {...}` is the bounded-cycle sentinel. In watch mode, the supervisor sleeps and relaunches after this line.
 - `/sandbox/.openshell-agent/status.json` is the atomic current state snapshot. Its `result.notes` field is Gator's plain-language diagnosis and next action for that cycle.
@@ -415,6 +416,28 @@ history file to tell whether a failure is repeating or whether the supervisor
 has begun a fresh cycle. Runtime logs remain useful for full command output and
 transport diagnostics.
 
+### Wake A Watcher
+
+When the operator says a PR changed, such as a pushed fix, a reply to a finding, or
+a cleared blocker, wake the watcher instead of waiting for its next poll or
+deleting and relaunching the sandbox:
+
+```bash
+gateway_name="<selected-gateway-name>"
+sandbox_name="<safe-sandbox-name>"
+[[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+
+openshell --gateway "$gateway_name" sandbox exec "$sandbox_name" -- \
+  bash /etc/openshell/agent-payload/runtime/supervisor.sh wake
+```
+
+- A sleeping watcher starts its next cycle within a few seconds.
+- A watcher in the middle of a cycle finishes that cycle undisturbed, then runs one more cycle instead of sleeping.
+- Waking keeps the sandbox, state, history, and providers. It does not bypass the same-SHA duplicate guard or review budgets, so an unnecessary wake posts nothing new.
+- Confirm the result in `/sandbox/.openshell-agent/status.json` or `history.jsonl`: the woken cycle's records carry `"trigger":"wake"`.
+- A non-zero exit with `no running watch-mode supervisor` or `supervisor is not running` means the watcher has exited, for example because it completed, failed terminally, or ran with `--once`. Inspect its last status before deciding whether to relaunch.
+
 For `review_thread_resolution_required`, GitHub will not let the current
 identity resolve a fixed or waived thread. A permitted user can resolve the
 thread in GitHub; Gator keeps watching without repeating the review on that head.
@@ -426,7 +449,7 @@ approval needs an updated payload.
 
 ## Restarting A Gator
 
-Restart when the payload must change, the sandbox is wedged without a sentinel, the model/tooling version changed, or a transient failure repeats past the useful retry point.
+Do not restart just to force a fresh check; wake the watcher instead (see Wake A Watcher). Restart when the payload must change, the sandbox is wedged without a sentinel, the model/tooling version changed, or a transient failure repeats past the useful retry point.
 
 Increment `payload_version` in `.agents/agents/gator/agent.yaml` whenever a
 merged change alters the Gator prompt, gate skill, reviewer contract, write
