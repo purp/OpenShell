@@ -123,6 +123,12 @@ wake_command() {
         :
     else
         echo "openshell-agent: did not signal supervisor pid $pid (process identity unverified or signal undeliverable); it will notice the wake request within ${OPENSHELL_AGENT_WAKE_POLL_SECONDS:-5}s" >&2
+        # Without a verified instance, pid $pid may no longer be the watcher,
+        # so do not claim the wake will run. Only watcher $instance can claim it.
+        if [[ "$identity" != "verified" ]]; then
+            echo "openshell-agent: wake queued for watcher instance $instance but not confirmed; check status.json for a cycle with \"trigger\":\"wake\""
+            return 0
+        fi
     fi
 
     fields="$(wake_status_snapshot || true)"

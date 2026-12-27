@@ -720,13 +720,24 @@ test_wake_addresses_current_instance() {
     register_watcher "$tmp/unrecorded" "$$" inst-b ""
     run_wake "$tmp/payload" "$tmp/unrecorded" "$tmp/proc" "$tmp/out" || fail "unrecorded watcher rejected"
     assert_contains "$tmp/out" "did not signal supervisor pid $$"
+    assert_contains "$tmp/out" "wake queued for watcher instance inst-b but not confirmed"
+    assert_not_contains "$tmp/out" "wake requested"
     assert_request_for "$tmp/unrecorded" inst-b
     [[ "$(notification_count)" -eq 0 ]] || fail "unverified process was notified"
+
+    # Unknown identity (malformed recorded start time): same fallback.
+    register_watcher "$tmp/malformed" "$$" inst-e "12x"
+    run_wake "$tmp/payload" "$tmp/malformed" "$tmp/proc" "$tmp/out" || fail "malformed start rejected"
+    assert_contains "$tmp/out" "but not confirmed"
+    assert_request_for "$tmp/malformed" inst-e
+    [[ "$(notification_count)" -eq 0 ]] || fail "malformed-identity process was notified"
 
     # Unknown identity (process table unavailable): same fallback.
     mkdir -p "$tmp/empty-proc"
     register_watcher "$tmp/unavailable" "$$" inst-c 4242
     run_wake "$tmp/payload" "$tmp/unavailable" "$tmp/empty-proc" "$tmp/out" || fail "unavailable identity rejected"
+    assert_contains "$tmp/out" "but not confirmed"
+    assert_not_contains "$tmp/out" "wake requested"
     assert_request_for "$tmp/unavailable" inst-c
     [[ "$(notification_count)" -eq 0 ]] || fail "unverifiable process was notified"
 
@@ -790,6 +801,7 @@ test_wake_status_is_diagnostic_only() {
             fail "python fallback refused a wake"
         assert_contains "$tmp/out" "the next cycle starts within a few seconds"
         assert_request_for "$tmp/python" inst-a
+        [[ "$(notification_count)" -eq 1 ]] || fail "python fallback did not notify the verified watcher once"
     fi
     register_watcher "$tmp/bare" "$$" inst-a 4242
     printf '%s\n' "$nested" > "$tmp/bare/status.json"
@@ -797,7 +809,39 @@ test_wake_status_is_diagnostic_only() {
         fail "wake without jq or python3 refused"
     assert_contains "$tmp/out" "the watcher starts one more cycle"
     assert_request_for "$tmp/bare" inst-a
+    [[ "$(notification_count)" -eq 1 ]] || fail "bare path did not notify the verified watcher once"
     printf 'ok - wake eligibility ignores diagnostic status\n'
+}
+
+# Real process table: a registration whose pid is now held by a different
+# process lifetime (start time mismatch) is rejected and never notified.
+test_wake_checks_real_process_identity() {
+    local tmp stat rest real_start
+    local -a fields
+    if ! stat="$(cat "/proc/$$/stat" 2>/dev/null)" || [[ "$stat" != *") "* ]]; then
+        printf 'ok - wake checks the real process identity # SKIP no /proc\n'
+        return
+    fi
+    rest="${stat##*) }"
+    read -r -a fields <<< "$rest"
+    real_start="${fields[19]:-}"
+    [[ "$real_start" =~ ^[0-9]+$ ]] || fail "cannot read test shell start time"
+    tmp="$(new_tmp)"
+    make_payload "$tmp/payload" 'exit 0'
+
+    register_watcher "$tmp/live" "$$" inst-live "$real_start"
+    run_wake "$tmp/payload" "$tmp/live" /proc "$tmp/out" || fail "live watcher rejected"
+    assert_request_for "$tmp/live" inst-live
+    [[ "$(notification_count)" -eq 1 ]] || fail "live watcher not notified exactly once"
+
+    register_watcher "$tmp/reused" "$$" inst-old $((real_start + 1))
+    if run_wake "$tmp/payload" "$tmp/reused" /proc "$tmp/out"; then
+        fail "wake accepted a reused pid"
+    fi
+    assert_contains "$tmp/out" "now belongs to another process"
+    [[ ! -e "$tmp/reused/wake.request" ]] || fail "request queued for a reused pid"
+    [[ "$(notification_count)" -eq 0 ]] || fail "reused pid was notified"
+    printf 'ok - wake checks the real process identity\n'
 }
 
 test_once_requires_sentinel
@@ -826,3 +870,4 @@ test_fresh_request_during_follow_up_runs_another_cycle
 test_replacement_ignores_predecessor_request
 test_wake_addresses_current_instance
 test_wake_status_is_diagnostic_only
+test_wake_checks_real_process_identity
