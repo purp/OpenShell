@@ -928,6 +928,189 @@ test_superseded_sleeping_supervisor_exits() {
     printf 'ok - superseded sleeping supervisor exits\n'
 }
 
+# Writes a flock(1) wrapper into $1 that pauses (bounded to about 10s) before
+# the supervisor's second timed lock acquisition until $2/resume exists.
+write_pausing_flock() {
+    local dir="$1"
+    local control="$2"
+    local real_flock
+    real_flock="$(command -v flock)"
+    mkdir -p "$dir"
+    cat > "$dir/flock" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "-w" ]]; then
+    calls=0
+    [[ -f "$control/calls" ]] && calls="\$(cat "$control/calls")"
+    calls=\$((calls + 1))
+    printf '%s\n' "\$calls" > "$control/calls"
+    if [[ "\$calls" -eq 2 ]]; then
+        touch "$control/paused"
+        for _ in \$(seq 1 100); do [[ -e "$control/resume" ]] && break; sleep 0.1; done
+    fi
+fi
+exec "$real_flock" "\$@"
+EOF
+    chmod +x "$dir/flock"
+}
+
+# A wake that runs after a supervisor claims the state directory must see
+# that supervisor's own status, never no status or a previous supervisor's.
+# The supervisor is paused just before its second state-lock acquisition,
+# which follows its claim of the state directory.
+test_wake_sees_claiming_supervisor_status() {
+    local previous="$1"
+    local tmp pid status=0
+    tmp="$(mktemp -d)"
+    CLEANUP_DIRS+=("$tmp")
+    make_payload "$tmp/payload" 'printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"'
+    write_pausing_flock "$tmp/bin" "$tmp"
+    mkdir -p "$tmp/payload/state"
+    if [[ "$previous" == "restart" ]]; then
+        # A previous watch supervisor left its sleeping status behind.
+        printf '%s\n' '{"schema_version":1,"cycle":3,"supervisor_state":"sleeping","run_mode":"watch"}' \
+            > "$tmp/payload/state/status.json"
+    fi
+
+    (
+        exec env PATH="$tmp/bin:$SUPERVISOR_PATH" \
+            OPENSHELL_AGENT_HARNESS=test \
+            OPENSHELL_AGENT_RUN_MODE=once \
+            OPENSHELL_AGENT_HEARTBEAT_SECONDS=0 \
+            OPENSHELL_AGENT_STATE_LOCK_TIMEOUT_SECONDS="$STATE_LOCK_TIMEOUT_SECONDS" \
+            OPENSHELL_AGENT_STATE_DIR="$tmp/payload/state" \
+            bash "$tmp/payload/runtime/supervisor.sh"
+    ) > "$tmp/output" 2>&1 &
+    pid=$!
+    CLEANUP_PIDS+=("$pid")
+    wait_for "supervisor to pause after its claim" test -e "$tmp/paused"
+    [[ -s "$tmp/payload/state/supervisor.pid" ]] || { touch "$tmp/resume"; fail "supervisor paused before its claim"; }
+
+    if wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output"; then
+        status=1
+    fi
+    touch "$tmp/resume"
+    [[ "$status" -eq 0 ]] || fail "wake succeeded against a once-mode supervisor ($previous)"
+    assert_contains "$tmp/wake-output" "agent is in once mode"
+    [[ ! -e "$tmp/payload/state/wake-request" ]] || fail "wake published to a once-mode supervisor ($previous)"
+    wait_for_exit "$pid" || fail "once-mode supervisor failed"
+    printf 'ok - wake sees the claiming supervisor status (%s)\n' "$previous"
+}
+
+# Writes a mktemp(1) wrapper into $1 that, while $2/fail-status-write exists,
+# returns a status snapshot temporary file whose writes fail with ENOSPC.
+write_failing_status_mktemp() {
+    local dir="$1"
+    local control="$2"
+    local real_mktemp
+    real_mktemp="$(command -v mktemp)"
+    mkdir -p "$dir"
+    cat > "$dir/mktemp" <<EOF
+#!/usr/bin/env bash
+if [[ -e "$control/fail-status-write" ]] && [[ "\${1:-}" == */.status.XXXXXX ]]; then
+    path="\$("$real_mktemp" "\$1")" || exit 1
+    rm -f "\$path"
+    ln -s /dev/full "\$path" || exit 1
+    attempts=0
+    [[ -f "$control/attempts" ]] && attempts="\$(cat "$control/attempts")"
+    printf '%s\n' "\$((attempts + 1))" > "$control/attempts"
+    printf '%s\n' "\$path"
+    exit 0
+fi
+exec "$real_mktemp" "\$@"
+EOF
+    chmod +x "$dir/mktemp"
+}
+
+status_write_attempts_at_least() {
+    [[ "$(cat "$1/attempts" 2>/dev/null || printf 0)" -ge "$2" ]]
+}
+
+# A failed status refresh during an active cycle (for example a full state
+# filesystem) must leave the valid status in place, remove its temporary
+# file, and be retried while the cycle is still running.
+test_failed_wake_status_refresh_is_retried() {
+    local tmp pid
+    tmp="$(mktemp -d)"
+    CLEANUP_DIRS+=("$tmp")
+    make_payload "$tmp/payload" "$(lock_test_adapter waiting)"
+    write_failing_status_mktemp "$tmp/bin" "$tmp"
+
+    SUPERVISOR_PATH="$tmp/bin:$SUPERVISOR_PATH" \
+        start_watch_supervisor "$tmp/payload" "$tmp/output" "$tmp/count"
+    pid=$!
+    CLEANUP_PIDS+=("$pid")
+    wait_for "active cycle" test -e "$tmp/count.started"
+    wait_for "running state" status_is "$tmp/payload/state" running
+    touch "$tmp/fail-status-write"
+    wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output" || fail "wake command failed"
+
+    # A second attempt means the first one has finished and failed.
+    wait_for "status refresh retry" status_write_attempts_at_least "$tmp" 2
+    [[ -f "$tmp/payload/state/status.json" ]] && [[ ! -L "$tmp/payload/state/status.json" ]] ||
+        { touch "$tmp/count.release"; fail "failed status refresh replaced status.json"; }
+    assert_contains "$tmp/payload/state/status.json" '"supervisor_state":"running"'
+    assert_contains "$tmp/payload/state/status.json" '"wake_pending":false'
+
+    rm -f "$tmp/fail-status-write"
+    wait_for "running status with pending wake" status_has "$tmp/payload/state" '"wake_pending":true'
+    [[ ! -e "$tmp/count.finished" ]] || fail "cycle finished before the status refresh was retried"
+    compgen -G "$tmp/payload/state/.status.*" >/dev/null && fail "failed status refresh left a temporary file"
+
+    touch "$tmp/count.release"
+    wait_for_exit "$pid" || fail "supervisor failed after wake"
+    assert_contains "$tmp/output" "starting watch cycle 2 with harness test (trigger: wake)"
+    printf 'ok - failed wake status refresh is retried (%s)\n' "$LOCK_LABEL"
+}
+
+cycle_output_with_token() {
+    grep -Fls "$1" /tmp/openshell-agent-cycle.* 2>/dev/null
+}
+
+cycle_output_exists() {
+    cycle_output_with_token "$1" >/dev/null
+}
+
+# A supervisor superseded while its adapter runs exits at its next state
+# transition without leaving the cycle output file behind, whether the
+# adapter printed no result or a malformed one.
+test_superseded_supervisor_removes_cycle_output() {
+    local label="$1"
+    local result="$2"
+    local tmp old_pid new_pid token
+    tmp="$(mktemp -d)"
+    CLEANUP_DIRS+=("$tmp")
+    token="cycle-output-token-$$-$RANDOM$RANDOM"
+    make_payload "$tmp/old" '
+state_file="${OPENSHELL_AGENT_TEST_STATE:?}"
+printf "%s\n" "'"$token"'"
+'"$BLOCK_UNTIL_RELEASED"'
+'"$result"'
+'
+    make_payload "$tmp/new" "$(lock_test_adapter complete)"
+
+    start_watch_supervisor "$tmp/old" "$tmp/old-output" "$tmp/old-count" "$tmp/state"
+    old_pid=$!
+    CLEANUP_PIDS+=("$old_pid")
+    wait_for "old supervisor cycle" test -e "$tmp/old-count.started"
+    wait_for "old cycle output" cycle_output_exists "$token"
+    start_watch_supervisor "$tmp/new" "$tmp/new-output" "$tmp/new-count" "$tmp/state"
+    new_pid=$!
+    CLEANUP_PIDS+=("$new_pid")
+    wait_for "replacement cycle" test -e "$tmp/new-count.started"
+
+    touch "$tmp/old-count.release"
+    wait_for_exit "$old_pid" || fail "superseded supervisor failed"
+    assert_contains "$tmp/old-output" "was replaced by a newer supervisor"
+    if cycle_output_exists "$token"; then
+        rm -f $(cycle_output_with_token "$token")
+        touch "$tmp/new-count.release"
+        fail "superseded supervisor left its cycle output behind"
+    fi
+    touch "$tmp/new-count.release"
+    wait_for_exit "$new_pid" || fail "replacement supervisor failed"
+    printf 'ok - superseded supervisor removes its cycle output (%s)\n' "$label"
+}
+
 # Builds a PATH directory that mirrors PATH without the named commands.
 path_without() {
     local dir="$1"
@@ -956,6 +1139,7 @@ run_lock_and_watch_tests() {
     test_killed_lock_holder_does_not_block_wake
     test_paused_wake_holds_off_terminal_transition
     test_killed_supervisor_stops_cycle_helpers
+    test_failed_wake_status_refresh_is_retried
 }
 
 # Repeats the lock and watcher tests on the Python JSON path (no jq) and on
@@ -968,6 +1152,8 @@ test_wake_fallback_paths() {
     printf '# without jq\n'
     SUPERVISOR_PATH="$(path_without "$tmp/no-jq" jq)"
     run_lock_and_watch_tests
+    test_wake_sees_claiming_supervisor_status fresh
+    test_wake_sees_claiming_supervisor_status restart
 
     printf '# without jq or flock\n'
     SUPERVISOR_PATH="$(path_without "$tmp/no-jq-flock" jq flock)"
@@ -1013,4 +1199,9 @@ test_state_lock_error_is_not_contention
 test_lock_is_kernel_managed_without_flock
 test_replacement_supervisor_owns_state_dir
 test_superseded_sleeping_supervisor_exits
+test_wake_sees_claiming_supervisor_status fresh
+test_wake_sees_claiming_supervisor_status restart
+test_failed_wake_status_refresh_is_retried
+test_superseded_supervisor_removes_cycle_output "no result" ':'
+test_superseded_supervisor_removes_cycle_output "malformed result" 'printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\""'
 test_wake_fallback_paths

@@ -399,11 +399,19 @@ print(json.dumps({
         "$harness_status" "$result_json"
 }
 
+# Checks every step explicitly, because callers may run it where errexit is
+# suppressed: a failed write (for example a full state filesystem) removes the
+# temporary file and leaves the previous status.json in place.
 write_status_snapshot() {
+    local record="$1"
     local snapshot_tmp
-    snapshot_tmp="$(mktemp "$STATE_DIR/.status.XXXXXX")"
-    printf '%s\n' "$1" > "$snapshot_tmp"
-    mv "$snapshot_tmp" "$STATE_DIR/status.json"
+
+    [[ -n "$record" ]] || return 1
+    snapshot_tmp="$(mktemp "$STATE_DIR/.status.XXXXXX")" || return 1
+    if ! printf '%s\n' "$record" > "$snapshot_tmp" || ! mv -f "$snapshot_tmp" "$STATE_DIR/status.json"; then
+        rm -f "$snapshot_tmp"
+        return 1
+    fi
 }
 
 # The supervisor never changes state or clears a wake request without the
@@ -447,11 +455,20 @@ supervisor_lock_owned() {
 # Every state transition holds the wake lock, so `wake` always reads a status
 # that matches what the supervisor will do with its marker. Starting a cycle
 # consumes every request queued before it, and retiring discards any request.
+#
+# The first transition also claims the state directory under the same lock
+# acquisition, so a wake never sees this supervisor's pid without its status
+# (or with a previous supervisor's status, such as once mode or terminal).
 transition_state() {
     local supervisor_state="$1"
     shift
 
-    supervisor_lock_owned
+    if [[ "$state_dir_claimed" == "true" ]]; then
+        supervisor_lock_owned
+    else
+        supervisor_lock || exit $?
+        claim_state_dir
+    fi
     case "$supervisor_state" in
         running)
             if [[ -e "$WAKE_FILE" ]] && [[ "$cycle_trigger" != "start" ]]; then
@@ -467,8 +484,23 @@ transition_state() {
     supervisor_unlock
 }
 
+claim_state_dir() {
+    local pid_tmp
+    pid_tmp="$(mktemp "$STATE_DIR/.supervisor.pid.XXXXXX")"
+    if ! printf '%s\n' "$SUPERVISOR_PID_RECORD" > "$pid_tmp" || ! mv -f "$pid_tmp" "$STATE_DIR/supervisor.pid"; then
+        rm -f "$pid_tmp"
+        echo "openshell-agent: cannot claim the state directory $STATE_DIR" >&2
+        exit 1
+    fi
+    state_dir_claimed=true
+}
+
+# Runs on every exit, including a superseded exit, so a cycle's harness
+# output never outlives the supervisor.
 retire_supervisor() {
+    [[ -z "${output_file:-}" ]] || rm -f "$output_file"
     [[ "$superseded" == "false" ]] || return 0
+    [[ "$state_dir_claimed" == "true" ]] || { supervisor_unlock; return 0; }
     [[ "$holds_wake_lock" == "true" ]] || supervisor_lock || return 0
     if owns_state_dir; then
         rm -f "$WAKE_FILE"
@@ -620,24 +652,28 @@ active_cycle_wake_watch() {
     done
 }
 
-# Returns non-zero only when the lock was contended, so the watcher retries.
+# Returns non-zero when the lock was contended or the snapshot could not be
+# generated or written, so the watcher retries while the cycle is active.
 publish_wake_pending_snapshot() {
     local status_file="$STATE_DIR/status.json"
-
-    local rc=0
+    local rc=0 record
 
     wake_lock_acquire "$WAKE_LOCK_DIR" || rc=$?
     # Retry contention; a lock that cannot be taken at all is left to the
     # supervisor, which stops at its next transition.
     [[ "$rc" -ne 1 ]] || return 1
     [[ "$rc" -eq 0 ]] || return 0
+    rc=0
     if [[ "$stopping" == "false" ]] && supervisor_alive && owns_state_dir &&
         [[ "$(wake_state_field "$status_file" cycle)" == "$cycle" ]] &&
         [[ "$(wake_state_field "$status_file" supervisor_state)" == "running" ]]; then
-        write_status_snapshot "$(state_record_json running "" '{}')" || true
+        if ! record="$(state_record_json running "" '{}')" || ! write_status_snapshot "$record"; then
+            echo "openshell-agent: could not refresh $status_file for the pending wake; retrying" >&2
+            rc=1
+        fi
     fi
     wake_lock_release
-    return 0
+    return "$rc"
 }
 
 retry_watch_cycle() {
@@ -712,15 +748,13 @@ transient_backoff_seconds=30
 cap_transient_backoff
 
 # The first cycle starts immediately, which satisfies any stale wake request.
-# Claim the state directory under the state lock so `supervisor.sh wake` can
-# tell this supervisor is running and any older supervisor stops writing
-# state, and discard any outstanding request whenever this one exits.
+# Its running transition claims the state directory under the state lock so
+# `supervisor.sh wake` can tell this supervisor is running and any older
+# supervisor stops writing state. Any outstanding request is discarded and
+# the cycle output removed whenever this supervisor exits.
 mkdir -p "$STATE_DIR"
-supervisor_lock || exit $?
-pid_tmp="$(mktemp "$STATE_DIR/.supervisor.pid.XXXXXX")"
-printf '%s\n' "$SUPERVISOR_PID_RECORD" > "$pid_tmp"
-mv "$pid_tmp" "$STATE_DIR/supervisor.pid"
-supervisor_unlock
+state_dir_claimed=false
+output_file=""
 trap retire_supervisor EXIT
 
 while true; do
@@ -739,22 +773,27 @@ while true; do
 
     result_line="$(grep -E '^OPENSHELL_AGENT_RESULT[[:space:]]+' "$output_file" | tail -n 1 || true)"
     result_json="${result_line#OPENSHELL_AGENT_RESULT }"
+    transport_failure=false
+    if [[ -z "$result_line" ]] && classify_transient_failure "$output_file"; then
+        transport_failure=true
+    fi
+    # Remove the harness output before any transition, which can exit.
+    rm -f "$output_file"
+    output_file=""
 
     if [[ -z "$result_line" ]]; then
         retry_reason="missing OPENSHELL_AGENT_RESULT after harness exit $harness_status"
-        if classify_transient_failure "$output_file"; then
+        if [[ "$transport_failure" == "true" ]]; then
             retry_reason="$retry_reason; upstream transport failure detected"
         fi
         diagnostic_json="$(diagnostic_result_json transient_failure missing_agent_result "$retry_reason")"
         transition_state "$([[ "$RUN_MODE" == "once" ]] && printf terminal || printf sleeping)" "$harness_status" "$diagnostic_json"
         if [[ "$RUN_MODE" == "once" ]]; then
-            rm -f "$output_file"
             if [[ "$harness_status" -ne 0 ]]; then
                 exit "$harness_status"
             fi
             exit 1
         fi
-        rm -f "$output_file"
         retry_watch_cycle "$retry_reason"
         continue
     fi
@@ -762,7 +801,6 @@ while true; do
     if ! valid_result_json "$result_json"; then
         diagnostic_json="$(diagnostic_result_json transient_failure malformed_agent_result "The harness returned malformed result JSON; the supervisor will retry.")"
         transition_state "$([[ "$RUN_MODE" == "once" ]] && printf terminal || printf sleeping)" "$harness_status" "$diagnostic_json"
-        rm -f "$output_file"
         if [[ "$RUN_MODE" == "once" ]]; then
             echo "openshell-agent: malformed OPENSHELL_AGENT_RESULT JSON" >&2
             exit 1
@@ -778,8 +816,6 @@ while true; do
     next_poll_seconds="$(json_number_field "$result_json" next_poll_seconds)"
     next_poll_seconds="$(safe_sleep_seconds "$next_poll_seconds")"
     [[ -n "$reason" ]] || reason="unspecified"
-
-    rm -f "$output_file"
 
     case "$status" in
         complete)
