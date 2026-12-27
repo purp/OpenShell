@@ -369,11 +369,12 @@ The launcher streams image-build and provisioning output to the terminal. Import
 
 - `Built image ...` means the local image build completed.
 - `Created sandbox: <name>` means OpenShell accepted the sandbox.
-- `openshell-agent: starting watch cycle` means the in-sandbox supervisor began a bounded cycle.
+- `openshell-agent: starting watch cycle N with harness H (trigger: T)` means the in-sandbox supervisor began a bounded cycle. `T` is `startup`, `schedule`, `retry`, or `wake`.
+- `openshell-agent: wake requested; ending sleep (was Ns until next cycle)` and `openshell-agent: wake requested during cycle N; skipping Ns sleep` mean an operator wake ended or skipped the poll sleep.
 - `OpenAI Codex v...` plus `model: ...` confirms the Codex CLI and model actually used.
 - `OPENSHELL_AGENT_RESULT {...}` is the bounded-cycle sentinel. In watch mode, the supervisor sleeps and relaunches after this line.
 - `/sandbox/.openshell-agent/status.json` is the atomic current state snapshot. Its `result.notes` field is Gator's plain-language diagnosis and next action for that cycle.
-- `/sandbox/.openshell-agent/history.jsonl` contains the latest 100 supervisor transitions, including active-cycle starts and completed cycle results.
+- `/sandbox/.openshell-agent/history.jsonl` contains the latest 100 supervisor transitions, including active-cycle starts and completed cycle results. Each record's `trigger` shows whether the schedule or a wake started that cycle, and `wake_requests` counts the wakes it consumed.
 - `openshell-agent: still running watch cycle ...` is a heartbeat during long active model cycles.
 - `review_feedback_lookup_failed` means Gator could not build the required cross-SHA feedback ledger and deliberately skipped a context-free review.
 - Large PRs use local Git trees for patch identity instead of GitHub's
@@ -400,6 +401,42 @@ openshell --gateway "$gateway_name" sandbox get "$sandbox_name"
 
 If `sandbox get` is not supported by the local CLI shape, use `openshell sandbox --help` and follow the current command help.
 
+### Wake A Watcher
+
+When the operator has pushed a fix, replied to a finding, or cleared a blocker,
+wake the watcher instead of waiting for its next poll (up to 15 minutes when
+`blocked`) or deleting and relaunching the sandbox:
+
+```bash
+gateway_name="<selected-gateway-name>"
+sandbox_name="<safe-sandbox-name>"
+[[ "$gateway_name" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid gateway name" >&2; exit 1; }
+[[ "$sandbox_name" =~ ^[a-z0-9]([a-z0-9-]{0,17}[a-z0-9])?$ ]] || { echo "invalid sandbox name" >&2; exit 1; }
+
+openshell --gateway "$gateway_name" sandbox exec "$sandbox_name" -- \
+  bash /etc/openshell/agent-payload/runtime/supervisor.sh wake
+```
+
+- A sleeping watcher starts its next cycle within a few seconds, with the same
+  assignment and payload as a scheduled cycle. The command prints
+  `wake acknowledged; the next cycle has started`.
+- A wake sent during a running cycle does not interrupt it. The command prints
+  `wake queued; a cycle is running, and one more cycle will start when it finishes`.
+  Several wakes sent during one cycle produce one extra cycle.
+- The command waits up to 15 seconds by default. Use `--timeout SECONDS`
+  (0-600) or `--no-wait` to change that. Exit codes: `0` started or queued,
+  `2` usage error, `3` no running watch-mode agent (`--once` runs, exited or
+  restarting watchers), `4` not acknowledged in time; the request stays queued.
+- Waking does not restart the agent or reset its state, history, or providers.
+  The same-SHA duplicate guard and review budgets still apply, so waking a
+  watcher with nothing new to report produces no new GitHub activity.
+- Requests are scoped to one watcher lifetime. A relaunched watcher discards
+  requests queued for its predecessor, including after a crash.
+
+Confirm the result from the `trigger` field in `status.json` or the
+`(trigger: wake)` cycle-start log line. `status.json` is diagnostic and can
+briefly lag the supervisor. The wake command's own report is authoritative.
+
 ### Interpret Common Sentinels
 
 | Sentinel | Meaning | Operator action |
@@ -425,6 +462,9 @@ requirements. A watcher deferring new-head review solely for workflow
 approval needs an updated payload.
 
 ## Restarting A Gator
+
+To make an otherwise healthy watcher re-check a PR now, wake it (see
+[Wake A Watcher](#wake-a-watcher)) instead of restarting it.
 
 Restart when the payload must change, the sandbox is wedged without a sentinel, the model/tooling version changed, or a transient failure repeats past the useful retry point.
 

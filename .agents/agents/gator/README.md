@@ -168,6 +168,41 @@ default `--option reviewer=single` runs the generalist alone.
 The specialist budget counts consults per review. It is separate from the
 three-round budget for posting new Warnings.
 
+## Waking a watcher
+
+A watcher sleeps for the `next_poll_seconds` its last cycle returned, up to 15
+minutes for a `blocked` PR. After you push a fix, reply to a finding, or clear a
+blocker, wake the watcher so it checks now:
+
+```shell
+openshell --gateway docker-dev sandbox exec gtr-pr-1234 -- \
+  bash /etc/openshell/agent-payload/runtime/supervisor.sh wake
+```
+
+- A sleeping watcher ends its sleep and starts its next cycle within a few
+  seconds. The cycle uses the same assignment and payload as a scheduled one.
+- A wake sent while a cycle is running does not interrupt it. The supervisor
+  runs one more cycle as soon as the current one finishes. Several wakes sent
+  during one cycle trigger only one extra cycle.
+- Waking does not restart the agent or reset its state, history, or providers.
+  Gator's same-head duplicate guard and review budgets still apply, so waking a
+  watcher that has nothing new to report causes no new GitHub activity.
+
+By default the command waits up to 15 seconds for the watcher to start the
+cycle. Use `--timeout SECONDS` (0-600) to change that, or `--no-wait` to queue
+the request and return. It exits `0` when the cycle has started or is queued
+behind a running cycle, `2` on a usage error, `3` when no watch-mode agent is
+running, and `4` when the watcher does not respond in time. The request stays
+queued in that case.
+
+Each cycle's `trigger` in `/sandbox/.openshell-agent/status.json` and
+`history.jsonl` is `startup`, `schedule`, `retry`, or `wake`. `wake_requests`
+counts the requests that cycle consumed. Requests belong to one watcher's
+lifetime. A relaunched or restarted watcher discards requests queued for its
+predecessor and starts with its own startup cycle. The mechanism is part of the
+shared agent runtime supervisor; it is not specific to Gator. It needs no
+inbound endpoint and sends no signals.
+
 The launcher preserves gateway-owned Codex refresh material without reading host refresh material or forcing rotation on subsequent launches. Lookup, configuration, and rotation errors fail the launch rather than triggering an automatic reset. After reauthenticating Codex locally, pass `--reset-refresh` only when you intend to replace the shared provider's refresh ownership; this affects other sandboxes using that provider.
 
 Workspace secrets are optional. Existing provider-owned refresh material remains supported; do not move a rotating Codex refresh token into a shared workspace secret merely to launch more Gators.
