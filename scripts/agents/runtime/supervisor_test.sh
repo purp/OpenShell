@@ -10,13 +10,9 @@ SUPERVISOR_UNDER_TEST="${SUPERVISOR_UNDER_TEST:-$(cd "$(dirname "${BASH_SOURCE[0
 # Background supervisors and held state locks are cleaned up even when a test
 # fails part way through.
 CLEANUP_PIDS=()
-CLEANUP_LOCKS=()
 CLEANUP_DIRS=()
 cleanup() {
     local item
-    for item in "${CLEANUP_LOCKS[@]+"${CLEANUP_LOCKS[@]}"}"; do
-        rm -f "$item"
-    done
     for item in "${CLEANUP_PIDS[@]+"${CLEANUP_PIDS[@]}"}"; do
         kill -KILL "$item" 2>/dev/null || true
     done
@@ -374,14 +370,38 @@ wait_for_exit() {
 
 # Supervisors and wake commands started by the wake tests run with this PATH,
 # so the same tests can exercise the jq-less and flock-less fallback paths.
+# The state lock is a kernel flock(2) lock on every path, so the test shell
+# always holds it with flock(1); LOCK_LABEL only names the path under test.
 SUPERVISOR_PATH="$PATH"
-TEST_LOCK_MODE=flock
+LOCK_LABEL=flock
 STATE_LOCK_TIMEOUT_SECONDS=10
 
 wake_supervisor() {
     PATH="$SUPERVISOR_PATH" \
         OPENSHELL_AGENT_STATE_LOCK_TIMEOUT_SECONDS="$STATE_LOCK_TIMEOUT_SECONDS" \
         OPENSHELL_AGENT_STATE_DIR="$1" bash "$SUPERVISOR_UNDER_TEST" wake
+}
+
+# Starts a watch supervisor in the background as the job itself (not a
+# subshell around it), so cleanup can stop it. The caller reads $! for its pid.
+start_watch_supervisor() {
+    local payload_dir="$1"
+    local output_file="$2"
+    local test_state="$3"
+    local state_dir="${4:-$payload_dir/state}"
+
+    (
+        exec env PATH="$SUPERVISOR_PATH" \
+            OPENSHELL_AGENT_HARNESS=test \
+            OPENSHELL_AGENT_RUN_MODE=watch \
+            OPENSHELL_AGENT_POLL_INTERVAL_SECONDS=1 \
+            OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES=2 \
+            OPENSHELL_AGENT_HEARTBEAT_SECONDS="${OPENSHELL_AGENT_HEARTBEAT_SECONDS:-0}" \
+            OPENSHELL_AGENT_STATE_LOCK_TIMEOUT_SECONDS="$STATE_LOCK_TIMEOUT_SECONDS" \
+            OPENSHELL_AGENT_STATE_DIR="$state_dir" \
+            OPENSHELL_AGENT_TEST_STATE="$test_state" \
+            bash "$payload_dir/runtime/supervisor.sh"
+    ) > "$output_file" 2>&1 &
 }
 
 test_wake_ends_sleep_and_starts_next_cycle() {
@@ -400,9 +420,10 @@ else
 fi
 '
 
-    OPENSHELL_AGENT_TEST_STATE="$tmp/count" OPENSHELL_AGENT_HEARTBEAT_SECONDS=60 \
-        run_supervisor "$tmp/payload" watch "$tmp/output" &
+    OPENSHELL_AGENT_HEARTBEAT_SECONDS=60 \
+        start_watch_supervisor "$tmp/payload" "$tmp/output" "$tmp/count"
     pid=$!
+    CLEANUP_PIDS+=("$pid")
     wait_for "sleeping state" status_is "$tmp/payload/state" sleeping
     assert_contains "$tmp/payload/state/status.json" '"trigger":"start"'
     wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output" || fail "wake command failed"
@@ -431,7 +452,7 @@ count=$((count + 1))
 printf "%s\n" "$count" > "$state_file"
 if [[ "$count" -lt 2 ]]; then
     touch "${state_file}.started"
-    while [[ ! -e "${state_file}.release" ]]; do sleep 0.1; done
+    for _ in $(seq 1 100); do [[ -e "${state_file}.release" ]] && break; sleep 0.1; done
     touch "${state_file}.finished"
     printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"waiting\",\"reason\":\"checks_pending\",\"next_poll_seconds\":600}"
 else
@@ -439,9 +460,9 @@ else
 fi
 '
 
-    OPENSHELL_AGENT_TEST_STATE="$tmp/count" \
-        run_supervisor "$tmp/payload" watch "$tmp/output" &
+    start_watch_supervisor "$tmp/payload" "$tmp/output" "$tmp/count"
     pid=$!
+    CLEANUP_PIDS+=("$pid")
     wait_for "active cycle" test -e "$tmp/count.started"
     wait_for "running state" status_is "$tmp/payload/state" running
     wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output" || fail "wake command failed"
@@ -462,57 +483,23 @@ fi
     printf 'ok - wake during cycle runs one more cycle without interrupting it\n'
 }
 
-# Starts a watch supervisor in the background as the job itself (not a
-# subshell around it), so cleanup can stop it. The caller reads $! for its pid.
-start_watch_supervisor() {
-    local payload_dir="$1"
-    local output_file="$2"
-    local test_state="$3"
-
-    (
-        exec env PATH="$SUPERVISOR_PATH" \
-            OPENSHELL_AGENT_HARNESS=test \
-            OPENSHELL_AGENT_RUN_MODE=watch \
-            OPENSHELL_AGENT_POLL_INTERVAL_SECONDS=1 \
-            OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES=2 \
-            OPENSHELL_AGENT_HEARTBEAT_SECONDS="${OPENSHELL_AGENT_HEARTBEAT_SECONDS:-0}" \
-            OPENSHELL_AGENT_STATE_LOCK_TIMEOUT_SECONDS="$STATE_LOCK_TIMEOUT_SECONDS" \
-            OPENSHELL_AGENT_STATE_DIR="$payload_dir/state" \
-            OPENSHELL_AGENT_TEST_STATE="$test_state" \
-            bash "$payload_dir/runtime/supervisor.sh"
-    ) > "$output_file" 2>&1 &
-}
-
 # Holds the lock that serializes wake publication with supervisor state
 # transitions, as a concurrent `wake` would while it publishes.
-# The flock is held on a descriptor of this test shell; the fallback lock is a
-# symlink naming this test shell's pid. Both match supervisor.sh.
+# The lock is held on a descriptor of this test shell. The descriptor is
+# closed when the test shell exits, so a failed test cannot leave it held.
 TEST_LOCK_FD=""
 hold_state_lock() {
-    if [[ "$TEST_LOCK_MODE" == "flock" ]]; then
-        exec {TEST_LOCK_FD}>>"$1/state.lock"
-        flock -w 10 "$TEST_LOCK_FD" || fail "could not take the state lock"
-    else
-        ln -s "$$" "$1/state.lock.owner" || fail "could not take the state lock"
-        CLEANUP_LOCKS+=("$1/state.lock.owner")
-    fi
+    exec {TEST_LOCK_FD}>>"$1/state.lock"
+    flock -w 10 "$TEST_LOCK_FD" || fail "could not take the state lock"
 }
 
 release_state_lock() {
-    if [[ "$TEST_LOCK_MODE" == "flock" ]]; then
-        flock -u "$TEST_LOCK_FD"
-        exec {TEST_LOCK_FD}>&-
-    else
-        rm -f "$1/state.lock.owner"
-    fi
+    flock -u "$TEST_LOCK_FD"
+    exec {TEST_LOCK_FD}>&-
 }
 
 state_lock_is_free() {
-    if [[ "$TEST_LOCK_MODE" == "flock" ]]; then
-        flock -n "$1/state.lock" true
-    else
-        [[ ! -L "$1/state.lock.owner" ]]
-    fi
+    flock -n "$1/state.lock" true && [[ ! -e "$1/state.lock.owner" ]]
 }
 
 status_has() {
@@ -698,13 +685,8 @@ test_killed_lock_holder_does_not_block_wake() {
     # taking it, must not leave a lock that blocks later wakes. A leftover
     # directory from the old mkdir-based lock must not block them either.
     mkdir "$tmp/payload/state/wake.lock"
-    if [[ "$TEST_LOCK_MODE" == "flock" ]]; then
-        bash -c 'exec 9>>"$1"; flock -w 10 9; : > "$2"; exec sleep 30' _ \
-            "$tmp/payload/state/state.lock" "$tmp/holder-ready" &
-    else
-        bash -c 'ln -s "$$" "$1.owner"; : > "$2"; exec sleep 30' _ \
-            "$tmp/payload/state/state.lock" "$tmp/holder-ready" &
-    fi
+    bash -c 'exec 9>>"$1"; flock -w 10 9; : > "$2"; exec sleep 30' _ \
+        "$tmp/payload/state/state.lock" "$tmp/holder-ready" &
     holder_pid=$!
     CLEANUP_PIDS+=("$holder_pid")
     wait_for "lock holder" test -e "$tmp/holder-ready"
@@ -716,7 +698,7 @@ test_killed_lock_holder_does_not_block_wake() {
     wait_for_exit "$pid" || fail "supervisor failed after wake"
     assert_contains "$tmp/output" "starting watch cycle 2 with harness test (trigger: wake)"
     state_lock_is_free "$tmp/payload/state" || fail "state lock left behind"
-    printf 'ok - killed lock holder does not block wake (%s)\n' "$TEST_LOCK_MODE"
+    printf 'ok - killed lock holder does not block wake (%s)\n' "$LOCK_LABEL"
 }
 
 test_paused_wake_holds_off_terminal_transition() {
@@ -746,7 +728,7 @@ test_paused_wake_holds_off_terminal_transition() {
     assert_contains "$tmp/payload/state/status.json" '"supervisor_state":"terminal"'
     [[ ! -e "$tmp/payload/state/wake-request" ]] || fail "retired supervisor left a wake request behind"
     state_lock_is_free "$tmp/payload/state" || fail "state lock left behind"
-    printf 'ok - paused wake holds off the terminal transition (%s)\n' "$TEST_LOCK_MODE"
+    printf 'ok - paused wake holds off the terminal transition (%s)\n' "$LOCK_LABEL"
 }
 
 test_killed_supervisor_stops_cycle_helpers() {
@@ -786,7 +768,164 @@ test_killed_supervisor_stops_cycle_helpers() {
     wait "$reader_pid" 2>/dev/null || true
     cmp -s "$tmp/payload/state/status.json" "$tmp/replacement-status.json" ||
         fail "orphaned wake watcher overwrote the replacement status"
-    printf 'ok - killed supervisor stops its cycle helpers (%s)\n' "$TEST_LOCK_MODE"
+    printf 'ok - killed supervisor stops its cycle helpers (%s)\n' "$LOCK_LABEL"
+}
+
+# A lock that cannot be taken at all (here `state.lock` is a directory) is an
+# error, not contention: the supervisor exits with it before its first cycle
+# instead of retrying forever, and wake reports it instead of a timeout.
+test_state_lock_error_is_not_contention() {
+    local tmp pid status=0
+    tmp="$(mktemp -d)"
+    CLEANUP_DIRS+=("$tmp")
+    make_payload "$tmp/payload" '
+touch "${OPENSHELL_AGENT_TEST_STATE:?}"
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+'
+    mkdir -p "$tmp/payload/state/state.lock"
+
+    STATE_LOCK_TIMEOUT_SECONDS=1 start_watch_supervisor "$tmp/payload" "$tmp/output" "$tmp/started"
+    pid=$!
+    CLEANUP_PIDS+=("$pid")
+    wait_for_exit "$pid" || status=$?
+    [[ "$status" -ne 0 ]] || fail "supervisor succeeded without the state lock"
+    assert_contains "$tmp/output" "cannot take the state lock"
+    ! grep -Fq "still waiting for the state lock" "$tmp/output" || fail "lock error was retried as contention"
+    [[ ! -e "$tmp/started" ]] || fail "cycle started without the state lock"
+    [[ ! -e "$tmp/payload/state/supervisor.pid" ]] || fail "supervisor claimed the state directory without the lock"
+
+    printf '%s\n' "$$" > "$tmp/payload/state/supervisor.pid"
+    if STATE_LOCK_TIMEOUT_SECONDS=5 wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output"; then
+        fail "wake succeeded without the state lock"
+    fi
+    assert_contains "$tmp/wake-output" "cannot take the supervisor state lock"
+    ! grep -Fq "timed out" "$tmp/wake-output" || fail "wake reported a lock error as a timeout"
+    [[ ! -e "$tmp/payload/state/wake-request" ]] || fail "wake published without the state lock"
+    printf 'ok - state lock errors are not retried as contention (%s)\n' "$LOCK_LABEL"
+}
+
+# The state lock is a kernel lock on every path, so a wake excludes and is
+# excluded by any flock(2) holder, and no reclaimable owner file exists that
+# two racing wakes could both judge stale.
+test_lock_is_kernel_managed_without_flock() {
+    local tmp
+    tmp="$(mktemp -d)"
+    CLEANUP_DIRS+=("$tmp")
+    mkdir -p "$tmp/state"
+    # The test shell is not a supervisor, so a wake that gets the lock stops
+    # at the liveness check without publishing.
+    printf '%s\n' "$$" > "$tmp/state/supervisor.pid"
+
+    hold_state_lock "$tmp/state"
+    if STATE_LOCK_TIMEOUT_SECONDS=1 wake_supervisor "$tmp/state" 2> "$tmp/wake-output"; then
+        fail "wake took a state lock held by another process"
+    fi
+    release_state_lock "$tmp/state"
+    assert_contains "$tmp/wake-output" "timed out waiting for the supervisor state lock"
+
+    if wake_supervisor "$tmp/state" 2> "$tmp/wake-output"; then
+        fail "wake succeeded without a running supervisor"
+    fi
+    assert_contains "$tmp/wake-output" "is not running"
+    [[ ! -e "$tmp/state/wake-request" ]] || fail "wake published without a running supervisor"
+    [[ ! -e "$tmp/state/state.lock.owner" ]] || fail "wake used a reclaimable owner file"
+    state_lock_is_free "$tmp/state" || fail "state lock left behind"
+    printf 'ok - state lock is kernel managed (%s)\n' "$LOCK_LABEL"
+}
+
+# Images with neither flock nor python3 fail closed instead of using a lock
+# that a stale-lock reclaim could break.
+test_wake_fails_closed_without_kernel_lock() {
+    local tmp pid status=0
+    tmp="$(mktemp -d)"
+    CLEANUP_DIRS+=("$tmp")
+    mkdir -p "$tmp/state"
+    printf '%s\n' "$$" > "$tmp/state/supervisor.pid"
+    if wake_supervisor "$tmp/state" 2> "$tmp/wake-output"; then
+        fail "wake succeeded without a kernel lock"
+    fi
+    assert_contains "$tmp/wake-output" "neither flock nor python3 is available"
+    [[ ! -e "$tmp/state/wake-request" ]] || fail "wake published without a kernel lock"
+
+    make_payload "$tmp/payload" '
+touch "${OPENSHELL_AGENT_TEST_STATE:?}"
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+'
+    start_watch_supervisor "$tmp/payload" "$tmp/output" "$tmp/started"
+    pid=$!
+    CLEANUP_PIDS+=("$pid")
+    wait_for_exit "$pid" || status=$?
+    [[ "$status" -ne 0 ]] || fail "supervisor ran without a kernel lock"
+    assert_contains "$tmp/output" "neither flock nor python3 is available"
+    [[ ! -e "$tmp/started" ]] || fail "cycle started without a kernel lock"
+    printf 'ok - wake and supervisor fail closed without a kernel lock\n'
+}
+
+# An overlapping restart: the old supervisor still has a cycle in flight when
+# a replacement claims the state directory and is woken. The old supervisor
+# must neither consume the replacement's wake nor write its own state.
+test_replacement_supervisor_owns_state_dir() {
+    local tmp old_pid new_pid
+    tmp="$(mktemp -d)"
+    CLEANUP_DIRS+=("$tmp")
+    make_payload "$tmp/old" '
+state_file="${OPENSHELL_AGENT_TEST_STATE:?}"
+'"$BLOCK_UNTIL_RELEASED"'
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"old_supervisor\"}"
+'
+    make_payload "$tmp/new" "$(lock_test_adapter waiting)"
+    touch "$tmp/new-count.release"
+
+    start_watch_supervisor "$tmp/old" "$tmp/old-output" "$tmp/old-count" "$tmp/state"
+    old_pid=$!
+    CLEANUP_PIDS+=("$old_pid")
+    wait_for "old supervisor cycle" test -e "$tmp/old-count.started"
+    start_watch_supervisor "$tmp/new" "$tmp/new-output" "$tmp/new-count" "$tmp/state"
+    new_pid=$!
+    CLEANUP_PIDS+=("$new_pid")
+    wait_for "replacement to sleep" output_has "$tmp/new-output" "sleeping 600s outside harness"
+
+    wake_supervisor "$tmp/state" 2> "$tmp/wake-output" || fail "wake command failed"
+    touch "$tmp/old-count.release"
+    wait_for_exit "$old_pid" || fail "superseded supervisor failed"
+    wait_for_exit "$new_pid" || fail "replacement supervisor failed after wake"
+
+    assert_contains "$tmp/old-output" "was replaced by a newer supervisor"
+    assert_contains "$tmp/new-output" "starting watch cycle 2 with harness test (trigger: wake)"
+    ! grep -Fq old_supervisor "$tmp/state/history.jsonl" || fail "superseded supervisor wrote state"
+    assert_contains "$tmp/state/status.json" '"supervisor_state":"terminal"'
+    assert_contains "$tmp/state/status.json" '"reason":"done"'
+    [[ "$(cat "$tmp/new-count")" -eq 2 ]] || fail "expected the replacement to run exactly two cycles"
+    printf 'ok - replacement supervisor owns the state directory (%s)\n' "$LOCK_LABEL"
+}
+
+# A superseded supervisor that is sleeping exits at its next wake poll rather
+# than lingering until its own schedule.
+test_superseded_sleeping_supervisor_exits() {
+    local tmp old_pid new_pid
+    tmp="$(mktemp -d)"
+    CLEANUP_DIRS+=("$tmp")
+    make_payload "$tmp/old" "$(lock_test_adapter waiting)"
+    touch "$tmp/old-count.release"
+    make_payload "$tmp/new" "$(lock_test_adapter complete)"
+
+    start_watch_supervisor "$tmp/old" "$tmp/old-output" "$tmp/old-count" "$tmp/state"
+    old_pid=$!
+    CLEANUP_PIDS+=("$old_pid")
+    wait_for "old supervisor to sleep" output_has "$tmp/old-output" "sleeping 600s outside harness"
+    start_watch_supervisor "$tmp/new" "$tmp/new-output" "$tmp/new-count" "$tmp/state"
+    new_pid=$!
+    CLEANUP_PIDS+=("$new_pid")
+    wait_for "replacement cycle" test -e "$tmp/new-count.started"
+
+    wait_for_exit "$old_pid" || fail "superseded supervisor failed"
+    assert_contains "$tmp/old-output" "was replaced by a newer supervisor"
+    status_is "$tmp/state" running || fail "superseded supervisor changed the replacement's state"
+    touch "$tmp/new-count.release"
+    wait_for_exit "$new_pid" || fail "replacement supervisor failed"
+    assert_contains "$tmp/new-output" "openshell-agent: complete (first)"
+    [[ "$(cat "$tmp/old-count")" -eq 1 ]] || fail "superseded supervisor ran another cycle"
+    printf 'ok - superseded sleeping supervisor exits\n'
 }
 
 # Builds a PATH directory that mirrors PATH without the named commands.
@@ -832,12 +971,20 @@ test_wake_fallback_paths() {
 
     printf '# without jq or flock\n'
     SUPERVISOR_PATH="$(path_without "$tmp/no-jq-flock" jq flock)"
-    TEST_LOCK_MODE="link"
+    LOCK_LABEL="python fcntl"
     run_lock_and_watch_tests
     test_retiring_supervisor_discards_wake_request
 
+    test_state_lock_error_is_not_contention
+    test_lock_is_kernel_managed_without_flock
+    test_replacement_supervisor_owns_state_dir
+
+    printf '# without flock or python3\n'
+    SUPERVISOR_PATH="$(path_without "$tmp/no-flock-python" flock python3)"
+    test_wake_fails_closed_without_kernel_lock
+
     SUPERVISOR_PATH="$PATH"
-    TEST_LOCK_MODE=flock
+    LOCK_LABEL=flock
 }
 
 test_once_requires_sentinel
@@ -862,4 +1009,8 @@ test_retiring_supervisor_discards_wake_request
 test_killed_lock_holder_does_not_block_wake
 test_paused_wake_holds_off_terminal_transition
 test_killed_supervisor_stops_cycle_helpers
+test_state_lock_error_is_not_contention
+test_lock_is_kernel_managed_without_flock
+test_replacement_supervisor_owns_state_dir
+test_superseded_sleeping_supervisor_exits
 test_wake_fallback_paths

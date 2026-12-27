@@ -34,65 +34,76 @@ if value is not None:
     sed -nE "s/^\{.*\"$key\"[[:space:]]*:[[:space:]]*\"?([^\",}]*)\"?.*/\1/p" "$file" | head -n 1
 }
 
-# Wake publication and supervisor state transitions are serialized by a lock on
-# `state.lock` in the state directory. With flock(1) the kernel releases the
-# lock when its holder exits, however it exits, so a killed wake can never
-# leave a lock behind. Without flock, the fallback lock is a symlink whose
-# target is the holder's pid; it is created atomically with its owner, so a
-# lock left by a killed process can always be reclaimed. Each attempt is
-# bounded by OPENSHELL_AGENT_STATE_LOCK_TIMEOUT_SECONDS.
+# Wake publication and supervisor state transitions are serialized by a
+# kernel-managed flock(2) lock on `state.lock` in the state directory. The
+# kernel releases it when its holder exits, however it exits, so a killed wake
+# or supervisor can never leave a lock behind and no process ever has to
+# reclaim one. flock(1) takes the lock where it is installed; otherwise
+# Python's fcntl.flock takes the same lock on the same open file description.
+# Without either, the lock fails closed rather than falling back to an
+# advisory scheme that a stale-lock reclaim could break.
+#
+# wake_lock_acquire returns 0 when it holds the lock, 1 only when the lock
+# stayed held by another process for OPENSHELL_AGENT_STATE_LOCK_TIMEOUT_SECONDS,
+# and any other status when the lock cannot be taken at all (for example
+# `state.lock` is not a regular file), so callers never retry a permanent error.
 STATE_LOCK_FD=""
-STATE_LOCK_MODE=""
 
 wake_lock_acquire() {
     local lock_file="$1"
     local timeout="${OPENSHELL_AGENT_STATE_LOCK_TIMEOUT_SECONDS:-10}"
-    local self="${BASHPID:-$$}"
-    local _ owner
+    local rc=0
 
     [[ "$timeout" =~ ^[0-9]+$ ]] && [[ "$timeout" -gt 0 ]] || timeout=10
+    if ! command -v flock >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+        echo "openshell-agent: neither flock nor python3 is available to lock $lock_file" >&2
+        return 2
+    fi
+    if ! exec {STATE_LOCK_FD}>>"$lock_file"; then
+        STATE_LOCK_FD=""
+        return 2
+    fi
     if command -v flock >/dev/null 2>&1; then
-        exec {STATE_LOCK_FD}>>"$lock_file" || return 1
-        if flock -w "$timeout" "$STATE_LOCK_FD"; then
-            STATE_LOCK_MODE=flock
-            return 0
-        fi
+        flock -w "$timeout" "$STATE_LOCK_FD" || rc=$?
+    else
+        python3 -I -c '
+import sys
+try:
+    import errno, fcntl, time
+    fd, deadline = int(sys.argv[1]), time.monotonic() + float(sys.argv[2])
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            sys.exit(0)
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.05)
+except SystemExit:
+    raise
+except BaseException as error:
+    print("openshell-agent: cannot lock %s: %s" % (sys.argv[3], error), file=sys.stderr)
+    sys.exit(2)
+' "$STATE_LOCK_FD" "$timeout" "$lock_file" || rc=$?
+    fi
+    if [[ "$rc" -ne 0 ]]; then
         exec {STATE_LOCK_FD}>&-
         STATE_LOCK_FD=""
-        return 1
     fi
-    for _ in $(seq 1 $((timeout * 20))); do
-        if ln -s "$self" "$lock_file.owner" 2>/dev/null; then
-            STATE_LOCK_MODE="link"
-            return 0
-        fi
-        owner="$(readlink "$lock_file.owner" 2>/dev/null || true)"
-        if [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null &&
-            [[ "$(readlink "$lock_file.owner" 2>/dev/null || true)" == "$owner" ]]; then
-            rm -f "$lock_file.owner"
-            continue
-        fi
-        sleep 0.05
-    done
-    return 1
+    return "$rc"
 }
 
 wake_lock_release() {
-    local lock_file="$1"
-
-    case "$STATE_LOCK_MODE" in
-        flock)
-            flock -u "$STATE_LOCK_FD" 2>/dev/null || true
-            exec {STATE_LOCK_FD}>&-
-            STATE_LOCK_FD=""
-            ;;
-        link)
-            if [[ "$(readlink "$lock_file.owner" 2>/dev/null || true)" == "${BASHPID:-$$}" ]]; then
-                rm -f "$lock_file.owner"
-            fi
-            ;;
-    esac
-    STATE_LOCK_MODE=""
+    [[ -n "$STATE_LOCK_FD" ]] || return 0
+    # Closing the only descriptor of the open file description releases the
+    # lock; flock -u also releases it if a child still holds a duplicate.
+    if command -v flock >/dev/null 2>&1; then
+        flock -u "$STATE_LOCK_FD" 2>/dev/null || true
+    fi
+    exec {STATE_LOCK_FD}>&-
+    STATE_LOCK_FD=""
 }
 
 wake_main() {
@@ -106,12 +117,16 @@ wake_main() {
     fi
     # Hold the lock across the status check and publication so the supervisor
     # cannot start a cycle or retire between the two.
-    if ! wake_lock_acquire "$lock_dir"; then
+    local rc=0
+    wake_lock_acquire "$lock_dir" || rc=$?
+    if [[ "$rc" -eq 1 ]]; then
         echo "openshell-agent: timed out waiting for the supervisor state lock at $lock_dir" >&2
         return 1
+    elif [[ "$rc" -ne 0 ]]; then
+        echo "openshell-agent: cannot take the supervisor state lock at $lock_dir (status $rc)" >&2
+        return "$rc"
     fi
-    # shellcheck disable=SC2064 # expand the local path now, not at exit
-    trap "wake_lock_release $(printf '%q' "$lock_dir")" EXIT
+    trap wake_lock_release EXIT
     wake_publish "$state_dir"
 }
 
@@ -206,6 +221,25 @@ SUPERVISOR_START_TIME="$(process_start_time "$$")"
 supervisor_alive() {
     kill -0 "$$" 2>/dev/null || return 1
     [[ -z "$SUPERVISOR_START_TIME" ]] || [[ "$(process_start_time "$$")" == "$SUPERVISOR_START_TIME" ]]
+}
+
+# One live owner per state directory. A supervisor claims the directory by
+# writing its pid and a unique generation to supervisor.pid under the state
+# lock. Before every state write or wake marker removal, it re-reads the file
+# under the same lock; once a replacement has claimed the directory, the old
+# supervisor exits without touching the replacement's state or wake requests.
+SUPERVISOR_GENERATION="$$-${SUPERVISOR_START_TIME:-0}-$(date +%s)-$RANDOM$RANDOM"
+SUPERVISOR_PID_RECORD="$$"$'\n'"$SUPERVISOR_GENERATION"
+superseded=false
+
+owns_state_dir() {
+    [[ "$(cat "$STATE_DIR/supervisor.pid" 2>/dev/null || true)" == "$SUPERVISOR_PID_RECORD" ]]
+}
+
+exit_superseded() {
+    superseded=true
+    echo "openshell-agent: supervisor $$ was replaced by a newer supervisor for $STATE_DIR; exiting without changing its state" >&2
+    exit 0
 }
 
 [[ -f "$PROMPT_FILE" ]] || { echo "missing agent prompt: $PROMPT_FILE" >&2; exit 1; }
@@ -375,18 +409,38 @@ write_status_snapshot() {
 # The supervisor never changes state or clears a wake request without the
 # lock: a wake that has read the status must publish before the supervisor
 # acts on it. Only a live holder can keep the lock, so this cannot deadlock on
-# a killed wake; a paused one delays the supervisor until it resumes.
+# a killed wake; a paused one delays the supervisor until it resumes. Only a
+# contention timeout is retried: a lock that cannot be taken at all returns
+# its error so the supervisor exits instead of spinning.
 supervisor_lock() {
-    until wake_lock_acquire "$WAKE_LOCK_DIR"; do
+    local rc
+    while true; do
+        rc=0
+        wake_lock_acquire "$WAKE_LOCK_DIR" || rc=$?
+        [[ "$rc" -eq 1 ]] || break
         echo "openshell-agent: still waiting for the state lock at $WAKE_LOCK_DIR held by a wake command" >&2
     done
+    if [[ "$rc" -ne 0 ]]; then
+        echo "openshell-agent: cannot take the state lock at $WAKE_LOCK_DIR (status $rc); stopping" >&2
+        return "$rc"
+    fi
     holds_wake_lock=true
 }
 
 supervisor_unlock() {
     if [[ "$holds_wake_lock" == "true" ]]; then
-        wake_lock_release "$WAKE_LOCK_DIR"
+        wake_lock_release
         holds_wake_lock=false
+    fi
+}
+
+# Takes the state lock and confirms this supervisor still owns the state
+# directory, exiting if the lock is unavailable or a replacement owns it.
+supervisor_lock_owned() {
+    supervisor_lock || exit $?
+    if ! owns_state_dir; then
+        supervisor_unlock
+        exit_superseded
     fi
 }
 
@@ -397,7 +451,7 @@ transition_state() {
     local supervisor_state="$1"
     shift
 
-    supervisor_lock
+    supervisor_lock_owned
     case "$supervisor_state" in
         running)
             if [[ -e "$WAKE_FILE" ]] && [[ "$cycle_trigger" != "start" ]]; then
@@ -414,8 +468,11 @@ transition_state() {
 }
 
 retire_supervisor() {
-    [[ "$holds_wake_lock" == "true" ]] || supervisor_lock
-    rm -f "$WAKE_FILE"
+    [[ "$superseded" == "false" ]] || return 0
+    [[ "$holds_wake_lock" == "true" ]] || supervisor_lock || return 0
+    if owns_state_dir; then
+        rm -f "$WAKE_FILE"
+    fi
     supervisor_unlock
 }
 
@@ -489,6 +546,10 @@ sleep_with_heartbeat() {
     local chunk
 
     while [[ "$remaining" -gt 0 ]]; do
+        # A replacement may have claimed the state directory; its wake
+        # requests are not ours to act on. supervisor.pid is replaced
+        # atomically, so this read needs no lock.
+        owns_state_dir || exit_superseded
         if wake_requested; then
             echo "openshell-agent: wake requested; ending sleep (was ${remaining}s until next cycle)" >&2
             next_cycle_trigger=wake
@@ -559,18 +620,23 @@ active_cycle_wake_watch() {
     done
 }
 
-# Returns non-zero only when the lock was not acquired, so the watcher retries.
+# Returns non-zero only when the lock was contended, so the watcher retries.
 publish_wake_pending_snapshot() {
     local status_file="$STATE_DIR/status.json"
 
-    wake_lock_acquire "$WAKE_LOCK_DIR" || return 1
-    if [[ "$stopping" == "false" ]] && supervisor_alive &&
-        [[ "$(head -n 1 "$STATE_DIR/supervisor.pid" 2>/dev/null || true)" == "$$" ]] &&
+    local rc=0
+
+    wake_lock_acquire "$WAKE_LOCK_DIR" || rc=$?
+    # Retry contention; a lock that cannot be taken at all is left to the
+    # supervisor, which stops at its next transition.
+    [[ "$rc" -ne 1 ]] || return 1
+    [[ "$rc" -eq 0 ]] || return 0
+    if [[ "$stopping" == "false" ]] && supervisor_alive && owns_state_dir &&
         [[ "$(wake_state_field "$status_file" cycle)" == "$cycle" ]] &&
         [[ "$(wake_state_field "$status_file" supervisor_state)" == "running" ]]; then
         write_status_snapshot "$(state_record_json running "" '{}')" || true
     fi
-    wake_lock_release "$WAKE_LOCK_DIR"
+    wake_lock_release
     return 0
 }
 
@@ -646,10 +712,15 @@ transient_backoff_seconds=30
 cap_transient_backoff
 
 # The first cycle starts immediately, which satisfies any stale wake request.
-# Record this supervisor so `supervisor.sh wake` can tell it is running, and
-# discard any outstanding request whenever it exits.
+# Claim the state directory under the state lock so `supervisor.sh wake` can
+# tell this supervisor is running and any older supervisor stops writing
+# state, and discard any outstanding request whenever this one exits.
 mkdir -p "$STATE_DIR"
-printf '%s\n' "$$" > "$STATE_DIR/supervisor.pid"
+supervisor_lock || exit $?
+pid_tmp="$(mktemp "$STATE_DIR/.supervisor.pid.XXXXXX")"
+printf '%s\n' "$SUPERVISOR_PID_RECORD" > "$pid_tmp"
+mv "$pid_tmp" "$STATE_DIR/supervisor.pid"
+supervisor_unlock
 trap retire_supervisor EXIT
 
 while true; do
