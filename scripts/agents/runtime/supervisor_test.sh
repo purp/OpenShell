@@ -7,6 +7,21 @@ set -euo pipefail
 
 SUPERVISOR_UNDER_TEST="${SUPERVISOR_UNDER_TEST:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/supervisor.sh}"
 
+# Background supervisors and held state locks are cleaned up even when a test
+# fails part way through.
+CLEANUP_PIDS=()
+CLEANUP_LOCKS=()
+cleanup() {
+    local item
+    for item in "${CLEANUP_LOCKS[@]+"${CLEANUP_LOCKS[@]}"}"; do
+        rm -rf "$item"
+    done
+    for item in "${CLEANUP_PIDS[@]+"${CLEANUP_PIDS[@]}"}"; do
+        kill "$item" 2>/dev/null || true
+    done
+}
+trap cleanup EXIT
+
 fail() {
     printf 'not ok - %s\n' "$*" >&2
     exit 1
@@ -435,6 +450,169 @@ fi
     printf 'ok - wake during cycle runs one more cycle without interrupting it\n'
 }
 
+# Starts a watch supervisor in the background as the job itself (not a
+# subshell around it), so cleanup can stop it. The caller reads $! for its pid.
+start_watch_supervisor() {
+    local payload_dir="$1"
+    local output_file="$2"
+    local test_state="$3"
+
+    (
+        exec env OPENSHELL_AGENT_HARNESS=test \
+            OPENSHELL_AGENT_RUN_MODE=watch \
+            OPENSHELL_AGENT_POLL_INTERVAL_SECONDS=1 \
+            OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES=2 \
+            OPENSHELL_AGENT_HEARTBEAT_SECONDS=0 \
+            OPENSHELL_AGENT_STATE_DIR="$payload_dir/state" \
+            OPENSHELL_AGENT_TEST_STATE="$test_state" \
+            bash "$payload_dir/runtime/supervisor.sh"
+    ) > "$output_file" 2>&1 &
+}
+
+# Holds the lock that serializes wake publication with supervisor state
+# transitions, as a concurrent `wake` would while it publishes.
+hold_state_lock() {
+    mkdir "$1/wake.lock"
+    CLEANUP_LOCKS+=("$1/wake.lock")
+    printf '%s\n' "$$" > "$1/wake.lock/owner"
+}
+
+release_state_lock() {
+    rm -rf "$1/wake.lock"
+}
+
+status_has() {
+    grep -Fq "$2" "$1/status.json" 2>/dev/null
+}
+
+output_has() {
+    grep -Fq "$2" "$1" 2>/dev/null
+}
+
+# Adapter fragment: block (bounded to about 10s) until the test releases it.
+BLOCK_UNTIL_RELEASED='
+touch "${state_file}.started"
+for _ in $(seq 1 100); do [[ -e "${state_file}.release" ]] && break; sleep 0.1; done
+touch "${state_file}.finished"
+'
+
+test_wake_during_cycle_refreshes_running_status() {
+    local tmp pid
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" '
+state_file="${OPENSHELL_AGENT_TEST_STATE:?}"
+count=0
+if [[ -f "$state_file" ]]; then count="$(cat "$state_file")"; fi
+count=$((count + 1))
+printf "%s\n" "$count" > "$state_file"
+if [[ "$count" -lt 2 ]]; then
+'"$BLOCK_UNTIL_RELEASED"'
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"waiting\",\"reason\":\"checks_pending\",\"next_poll_seconds\":600}"
+else
+    printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+fi
+'
+
+    start_watch_supervisor "$tmp/payload" "$tmp/output" "$tmp/count"
+    pid=$!
+    CLEANUP_PIDS+=("$pid")
+    wait_for "active cycle" test -e "$tmp/count.started"
+    wait_for "running state" status_is "$tmp/payload/state" running
+    assert_contains "$tmp/payload/state/status.json" '"wake_pending":false'
+    wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output" || fail "wake command failed"
+
+    # The harness is still held, so only the supervisor can refresh the status.
+    wait_for "running status with pending wake" status_has "$tmp/payload/state" '"wake_pending":true'
+    [[ ! -e "$tmp/count.finished" ]] || fail "cycle finished before the status refresh was checked"
+    assert_contains "$tmp/payload/state/status.json" '"supervisor_state":"running"'
+    assert_contains "$tmp/payload/state/status.json" '"cycle":1,'
+
+    touch "$tmp/count.release"
+    wait_for_exit "$pid" || fail "supervisor failed after wake"
+    assert_contains "$tmp/output" "starting watch cycle 2 with harness test (trigger: wake)"
+    [[ "$(cat "$tmp/count")" -eq 2 ]] || fail "expected exactly one extra cycle"
+    printf 'ok - wake during cycle refreshes the running status\n'
+}
+
+test_wakes_before_cycle_start_coalesce() {
+    local tmp pid
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" '
+state_file="${OPENSHELL_AGENT_TEST_STATE:?}"
+count=0
+if [[ -f "$state_file" ]]; then count="$(cat "$state_file")"; fi
+count=$((count + 1))
+printf "%s\n" "$count" > "$state_file"
+case "$count" in
+    1) printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"blocked\",\"reason\":\"needs_author\",\"next_poll_seconds\":600}" ;;
+    2) printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"waiting\",\"reason\":\"checks_pending\",\"next_poll_seconds\":1}" ;;
+    *) printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}" ;;
+esac
+'
+
+    start_watch_supervisor "$tmp/payload" "$tmp/output" "$tmp/count"
+    pid=$!
+    CLEANUP_PIDS+=("$pid")
+    wait_for "sleeping state" status_is "$tmp/payload/state" sleeping
+    wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output" || fail "first wake failed"
+
+    # Keep the supervisor between ending its sleep and starting cycle 2, then
+    # queue a second request in that window.
+    hold_state_lock "$tmp/payload/state"
+    wait_for "sleep to end" output_has "$tmp/output" "wake requested; ending sleep"
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$tmp/payload/state/wake-request"
+    [[ "$(cat "$tmp/count")" -eq 1 ]] || fail "cycle 2 started while the state lock was held"
+    release_state_lock "$tmp/payload/state"
+
+    wait_for_exit "$pid" || fail "supervisor failed after wake"
+    assert_contains "$tmp/output" "starting watch cycle 2 with harness test (trigger: wake)"
+    assert_contains "$tmp/output" "starting watch cycle 3 with harness test (trigger: schedule)"
+    [[ "$(cat "$tmp/count")" -eq 3 ]] || fail "expected the queued wakes to target one cycle"
+    [[ ! -e "$tmp/payload/state/wake-request" ]] || fail "wake request was not consumed"
+    printf 'ok - wakes queued before a cycle starts coalesce into it\n'
+}
+
+test_retiring_supervisor_discards_wake_request() {
+    local tmp pid wake_pid
+    tmp="$(mktemp -d)"
+    make_payload "$tmp/payload" '
+state_file="${OPENSHELL_AGENT_TEST_STATE:?}"
+'"$BLOCK_UNTIL_RELEASED"'
+printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done\"}"
+'
+
+    start_watch_supervisor "$tmp/payload" "$tmp/output" "$tmp/count"
+    pid=$!
+    CLEANUP_PIDS+=("$pid")
+    wait_for "active cycle" test -e "$tmp/count.started"
+    wait_for "running state" status_is "$tmp/payload/state" running
+
+    # A wake that has read the running status holds the lock while the harness
+    # completes, so the supervisor cannot retire until it publishes.
+    hold_state_lock "$tmp/payload/state"
+    touch "$tmp/count.release"
+    wait_for "cycle to finish" test -e "$tmp/count.finished"
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$tmp/payload/state/wake-request"
+    # A real wake racing the terminal transition must also leave nothing behind.
+    wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output" &
+    wake_pid=$!
+    CLEANUP_PIDS+=("$wake_pid")
+    status_is "$tmp/payload/state" running || fail "supervisor retired while the state lock was held"
+    release_state_lock "$tmp/payload/state"
+
+    wait_for_exit "$pid" || fail "supervisor failed to complete"
+    wait_for_exit "$wake_pid" || true
+    assert_contains "$tmp/output" "openshell-agent: complete (done)"
+    assert_contains "$tmp/payload/state/status.json" '"supervisor_state":"terminal"'
+    [[ ! -e "$tmp/payload/state/wake-request" ]] || fail "retired supervisor left a wake request behind"
+    if wake_supervisor "$tmp/payload/state" 2> "$tmp/wake-output"; then
+        fail "wake succeeded after the supervisor retired"
+    fi
+    [[ ! -e "$tmp/payload/state/wake-request" ]] || fail "wake published after the supervisor retired"
+    [[ ! -e "$tmp/payload/state/wake.lock" ]] || fail "state lock left behind"
+    printf 'ok - retiring supervisor discards outstanding wake requests\n'
+}
+
 test_wake_refuses_without_running_watch_supervisor() {
     local tmp
     tmp="$(mktemp -d)"
@@ -469,3 +647,6 @@ test_missing_runtime_task_fails_closed
 test_wake_ends_sleep_and_starts_next_cycle
 test_wake_during_cycle_runs_one_more_cycle
 test_wake_refuses_without_running_watch_supervisor
+test_wake_during_cycle_refreshes_running_status
+test_wakes_before_cycle_start_coalesce
+test_retiring_supervisor_discards_wake_request
