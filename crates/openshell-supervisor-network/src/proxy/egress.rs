@@ -301,15 +301,20 @@ pub(super) fn connect_span(intent: &EgressIntent) -> tracing::Span {
 }
 
 pub(super) fn resolve_span(parent: &tracing::Span) -> tracing::Span {
-    tracing::debug_span!(parent: parent, "supervisor.egress.resolve")
+    crate::telemetry::in_parent_dispatch(
+        parent,
+        || tracing::debug_span!(parent: parent, "supervisor.egress.resolve"),
+    )
 }
 
 pub(super) fn dial_span(parent: &tracing::Span) -> tracing::Span {
-    tracing::debug_span!(
-        parent: parent,
-        "supervisor.egress.dial",
-        otel.status_code = tracing::field::Empty,
-    )
+    crate::telemetry::in_parent_dispatch(parent, || {
+        tracing::debug_span!(
+            parent: parent,
+            "supervisor.egress.dial",
+            otel.status_code = tracing::field::Empty,
+        )
+    })
 }
 
 pub(super) fn mark_error(span: &tracing::Span) {
@@ -403,6 +408,34 @@ mod tests {
             );
             assert_eq!(authorize.1, tracing::Level::DEBUG);
         });
+    }
+
+    /// Under `cargo test`, a global subscriber can be installed by another test
+    /// after a connection's span exists. Child spans must stay in the parent's
+    /// registry instead of asking the now-current one to clone a foreign ID.
+    #[test]
+    fn egress_children_follow_their_parent_dispatcher() {
+        use tracing_subscriber::registry::LookupSpan as _;
+
+        let intent = EgressIntent::connect("api.example.com".to_string(), 443);
+        let owner = tracing::Dispatch::new(tracing_subscriber::registry());
+        let connect = tracing::dispatcher::with_default(&owner, || connect_span(&intent));
+        assert!(!connect.is_disabled());
+
+        let children = tracing::dispatcher::with_default(
+            &tracing::Dispatch::new(tracing_subscriber::registry()),
+            || [resolve_span(&connect), dial_span(&connect)],
+        );
+
+        let registry = owner
+            .downcast_ref::<tracing_subscriber::Registry>()
+            .expect("owner is a registry");
+        for child in &children {
+            let data = registry
+                .span(&child.id().expect("child span enabled"))
+                .expect("child lives in its parent's registry");
+            assert_eq!(data.parent().map(|parent| parent.id()), connect.id());
+        }
     }
 
     #[test]

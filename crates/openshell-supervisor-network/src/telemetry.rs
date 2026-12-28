@@ -18,6 +18,21 @@ macro_rules! egress_emit {
 }
 pub(crate) use egress_emit;
 
+/// Run `make` under the dispatcher that owns `parent`.
+///
+/// `tracing` creates a span under the caller's current dispatcher even when its
+/// parent is explicit. A registry panics when asked to clone a parent ID it did
+/// not issue, so a child created after the current dispatcher changed (for
+/// example a different thread-local subscriber, or a global default installed
+/// later in the process) must be created where its parent lives. A disabled
+/// parent has no dispatcher and leaves the current one in place.
+pub fn in_parent_dispatch<T>(parent: &tracing::Span, make: impl FnOnce() -> T) -> T {
+    match parent.with_subscriber(|(_, dispatch)| dispatch.clone()) {
+        Some(dispatch) => tracing::dispatcher::with_default(&dispatch, make),
+        None => make(),
+    }
+}
+
 fn is_denied(event: &OcsfEvent) -> bool {
     match event {
         OcsfEvent::NetworkActivity(event) => event.action == Some(ActionId::Denied),
@@ -117,16 +132,18 @@ fn deny_span(event: &HttpActivityEvent, parent: Option<&tracing::Span>) -> Optio
         return None;
     }
     let parent = parent.cloned().unwrap_or_else(tracing::Span::current);
-    Some(tracing::info_span!(
-        parent: &parent,
-        "supervisor.egress.deny",
-        openshell.policy.decision = "deny",
-        openshell.policy.name = event.firewall_rule.as_ref().map(|rule| rule.name.as_str()),
-        openshell.policy.reason = event.base.status_detail.as_deref(),
-        server.address = address,
-        server.port = port.map(i64::from),
-        ocsf.class_uid = i64::from(event.base.class_uid),
-    ))
+    Some(in_parent_dispatch(&parent, || {
+        tracing::info_span!(
+            parent: &parent,
+            "supervisor.egress.deny",
+            openshell.policy.decision = "deny",
+            openshell.policy.name = event.firewall_rule.as_ref().map(|rule| rule.name.as_str()),
+            openshell.policy.reason = event.base.status_detail.as_deref(),
+            server.address = address,
+            server.port = port.map(i64::from),
+            ocsf.class_uid = i64::from(event.base.class_uid),
+        )
+    }))
 }
 
 /// Deny spans one destination can export at once; one more is allowed per
